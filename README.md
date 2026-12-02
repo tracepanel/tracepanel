@@ -120,7 +120,7 @@ store.
 
 You don't install the agent yourself. `pip install tracepanel` and
 `npm install @tracepanel/js` bring it, and the Java SDK downloads it from
-Maven Central the first time. The first trace starts it, and it exits after 30
+npm the first time. The first trace starts it, and it exits after 30
 minutes unused. To install it alone:
 
 ```bash
