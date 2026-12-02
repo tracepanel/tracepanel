@@ -32,10 +32,9 @@ use tracepanel_store_local::{
 #[exclude = "NOTICES"]
 struct Assets;
 
-/// What the agent's licenses ask to go with it, wherever the binary goes (a wheel, an npm package, Maven Central, a
-/// copy the Java SDK caches): its own license and notice, then the third parties' it is built from
-/// (THIRD-PARTY-NOTICES, written by scripts/notices.py). `tracepanel-agent licenses` prints it; the console's
-/// Licenses link opens `/api/licenses`.
+/// What the agent's licenses ask to go with it, wherever the binary goes (a wheel, an npm package, a copy the Java SDK
+/// caches): its own license and notice, then the third parties' it is built from (THIRD-PARTY-NOTICES, written by
+/// scripts/notices.py). `tracepanel-agent licenses` prints it; the console's Licenses link opens `/api/licenses`.
 pub const LICENSES: &str = concat!(
     include_str!("../../../LICENSE"),
     "\n\n",

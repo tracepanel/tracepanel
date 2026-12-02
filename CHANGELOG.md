@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The agent is no longer published to Maven Central: the Java SDK downloads
+  it from npm, as the other SDKs do. Versions already there stay.
+
 ## 0.17.0 (2026-11-20)
 
 ### Changed
