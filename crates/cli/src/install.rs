@@ -1,0 +1,1252 @@
+//! `tracepanel-agent mcp install` and `mcp uninstall`: the MCP server set up in a project for the coding agents it
+//! uses, in each one's project config (`.mcp.json` for Claude Code, `.cursor/mcp.json`, `.vscode/mcp.json`,
+//! `.codex/config.toml`), and a short block of instructions in `AGENTS.md` (and `CLAUDE.md`, when there is one: Claude
+//! Code reads `AGENTS.md` only without it). Other servers, keys, comments and the text around the block stay as they
+//! were; a second run changes nothing; a `tracepanel` server that runs something else stays unless `--force`.
+
+use crate::jsonc;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// The server's name in every config.
+const NAME: &str = "tracepanel";
+const START: &str = "<!-- tracepanel:start -->";
+const END: &str = "<!-- tracepanel:end -->";
+
+/// The instructions for the coding agent, between the markers.
+const INSTRUCTIONS: &str = "## Tracepanel
+
+This app records each request, task and command with Tracepanel: its SQL,
+calls, errors, logs and timings, with issues such as N+1 queries found in
+them. The `tracepanel` MCP server reads these traces. Use its tools when:
+
+- an endpoint or task is slow, or runs many SQL queries (N+1);
+- a request fails or a task errors, and you need where and why;
+- you changed code a request runs, to check what it does now.
+
+The loop:
+
+1. Reproduce: make the request (curl, a test) with the app running.
+2. `find_traces`, then `get_trace`: the issues, their place in the code and
+   the suggested fix.
+3. Fix the code.
+4. Make the request again: `wait_for_trace` returns its new trace.
+5. `compare_traces` before and after: time, SQL, issues fixed or new.
+
+For CPU time, send the request with the header `X-Tracepanel-Profile: 1`
+(`memory` for memory too), then read it with `get_profile`.";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Client {
+    Claude,
+    Cursor,
+    Vscode,
+    Codex,
+}
+
+const ALL: [Client; 4] = [
+    Client::Claude,
+    Client::Cursor,
+    Client::Vscode,
+    Client::Codex,
+];
+
+impl Client {
+    fn name(self) -> &'static str {
+        match self {
+            Client::Claude => "Claude Code",
+            Client::Cursor => "Cursor",
+            Client::Vscode => "VS Code",
+            Client::Codex => "Codex",
+        }
+    }
+
+    /// Its project config, from the project's directory.
+    fn file(self) -> &'static str {
+        match self {
+            Client::Claude => ".mcp.json",
+            Client::Cursor => ".cursor/mcp.json",
+            Client::Vscode => ".vscode/mcp.json",
+            Client::Codex => ".codex/config.toml",
+        }
+    }
+
+    /// The JSON config's object of servers.
+    fn servers_key(self) -> &'static str {
+        match self {
+            Client::Vscode => "servers",
+            _ => "mcpServers",
+        }
+    }
+
+    /// The files that say a project uses it.
+    fn signs(self) -> &'static [&'static str] {
+        match self {
+            Client::Claude => &[".claude", ".mcp.json", "CLAUDE.md"],
+            Client::Cursor => &[".cursor"],
+            Client::Vscode => &[".vscode"],
+            Client::Codex => &[".codex", "AGENTS.md"],
+        }
+    }
+}
+
+/// `--client`: `claude`, `cursor`, `vscode`, `codex` or `all`, several with commas.
+pub fn parse_clients(value: &str) -> Result<Vec<Client>, String> {
+    let mut clients = Vec::new();
+    for name in value.split(',').map(str::trim) {
+        let found: &[Client] = match name {
+            "claude" => &[Client::Claude],
+            "cursor" => &[Client::Cursor],
+            "vscode" => &[Client::Vscode],
+            "codex" => &[Client::Codex],
+            "all" => &ALL,
+            _ => {
+                return Err(format!(
+                    "--client takes claude, cursor, vscode, codex or all, not {name}"
+                ));
+            }
+        };
+        for client in found {
+            if !clients.contains(client) {
+                clients.push(*client);
+            }
+        }
+    }
+    Ok(clients)
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Options {
+    pub uninstall: bool,
+    /// `--client`; else the clients whose files the project has.
+    pub clients: Option<Vec<Client>>,
+    /// `--command`: what the configs run, split into words.
+    pub command: Option<Vec<String>>,
+    pub force: bool,
+    pub instructions: bool,
+    /// `--dir` and `--values`, passed on to `mcp` when the configs run the agent itself.
+    pub dir: Option<PathBuf>,
+    pub values: bool,
+}
+
+/// What a config runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Server {
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+impl Server {
+    fn line(&self) -> String {
+        std::iter::once(&self.command)
+            .chain(&self.args)
+            .map(|word| quote(word))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+fn quote(word: &str) -> String {
+    if !word.is_empty() && !word.contains(|c: char| c.is_whitespace() || "'\"".contains(c)) {
+        word.into()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// A command line split into words as a shell would: quotes group, a backslash escapes outside single quotes.
+pub fn split_command(line: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => words.extend(word.take()),
+            '\'' => {
+                let word = word.get_or_insert_default();
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => word.push(c),
+                        None => return Err("--command has a ' that doesn't close".into()),
+                    }
+                }
+            }
+            '"' => {
+                let word = word.get_or_insert_default();
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => word.extend(chars.next()),
+                        Some(c) => word.push(c),
+                        None => return Err("--command has a \" that doesn't close".into()),
+                    }
+                }
+            }
+            '\\' => word.get_or_insert_default().extend(chars.next()),
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    if words.is_empty() {
+        return Err("--command needs a command".into());
+    }
+    Ok(words)
+}
+
+/// The server to write, and how its command was chosen.
+fn server(options: &Options, on_path: bool, exe: &Path) -> (Server, String) {
+    if let Some(words) = &options.command {
+        let server = Server {
+            command: words[0].clone(),
+            args: words[1..].to_vec(),
+        };
+        return (server, "as given".into());
+    }
+    let mut args = vec!["mcp".to_owned()];
+    if let Some(dir) = &options.dir {
+        args.extend(["--dir".to_owned(), dir.display().to_string()]);
+    }
+    if options.values {
+        args.push("--values".into());
+    }
+    if on_path {
+        let server = Server {
+            command: "tracepanel-agent".into(),
+            args,
+        };
+        (server, "tracepanel-agent is on PATH".into())
+    } else {
+        let server = Server {
+            command: exe.display().to_string(),
+            args,
+        };
+        (
+            server,
+            "tracepanel-agent isn't on PATH: the full path to this one".into(),
+        )
+    }
+}
+
+/// Whether `tracepanel-agent` is a program on PATH.
+fn on_path() -> bool {
+    let name = if cfg!(windows) {
+        "tracepanel-agent.exe"
+    } else {
+        "tracepanel-agent"
+    };
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| {
+            let file = dir.join(name);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            file.is_file()
+        })
+    })
+}
+
+/// What setting up a config came to.
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    /// The new text, with the server added.
+    Added(String),
+    /// The new text, with the other `tracepanel` server replaced (`--force`).
+    Replaced(String),
+    Same,
+    /// A `tracepanel` server that runs something else: what it runs.
+    Differs(String),
+}
+
+/// What removing came to.
+#[derive(Debug, PartialEq)]
+pub enum Removal {
+    Absent,
+    /// The new text.
+    Removed(String),
+    /// Nothing else was left: the file goes.
+    Emptied,
+}
+
+fn json_entry(server: &Server, unit: &str, depth: usize) -> String {
+    jsonc::object_text(
+        &[
+            ("type", "\"stdio\"".into()),
+            (
+                "command",
+                serde_json::Value::from(server.command.as_str()).to_string(),
+            ),
+            ("args", json_args(server)),
+        ],
+        unit,
+        depth,
+    )
+}
+
+/// The args on one line, as `["run", "tracepanel", "mcp"]` (TOML writes arrays of strings the same way).
+fn json_args(server: &Server) -> String {
+    let args: Vec<String> = server
+        .args
+        .iter()
+        .map(|arg| serde_json::Value::from(arg.as_str()).to_string())
+        .collect();
+    format!("[{}]", args.join(", "))
+}
+
+/// What a config's server runs, said as a command line (or its URL).
+fn runs(value: &serde_json::Value) -> Option<Server> {
+    let command = value.get("command")?.as_str()?.to_owned();
+    let args = match value.get("args") {
+        None => Vec::new(),
+        Some(args) => args
+            .as_array()?
+            .iter()
+            .map(|arg| arg.as_str().map(str::to_owned))
+            .collect::<Option<_>>()?,
+    };
+    Some(Server { command, args })
+}
+
+fn differs(existing: &serde_json::Value, server: &Server) -> String {
+    let existing = match (runs(existing), existing.get("url")) {
+        (Some(runs), _) => format!("runs `{}`", runs.line()),
+        (None, Some(url)) => format!("is at {url}"),
+        (None, None) => "is something else".into(),
+    };
+    format!("its \"{NAME}\" {existing}, not `{}`", server.line())
+}
+
+/// The server set up in a JSON config (Claude Code's, Cursor's, VS Code's) whose servers are under `key`.
+pub fn json_install(
+    text: Option<&str>,
+    key: &str,
+    server: &Server,
+    force: bool,
+) -> Result<Outcome, String> {
+    let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+        let servers = jsonc::object_text(&[(NAME, json_entry(server, "  ", 2))], "  ", 1);
+        return Ok(Outcome::Added(
+            jsonc::object_text(&[(key, servers)], "  ", 0) + "\n",
+        ));
+    };
+    let root = jsonc::parse(text)?;
+    if root.members().is_none() {
+        return Err("not a JSON object".into());
+    }
+    let unit = jsonc::indent_unit(text, &root);
+    let Some(servers) = root.get(key) else {
+        let servers = jsonc::object_text(&[(NAME, json_entry(server, &unit, 2))], &unit, 1);
+        return Ok(Outcome::Added(jsonc::insert(
+            text, &root, 0, key, &servers, &unit,
+        )));
+    };
+    if servers.value.members().is_none() {
+        return Err(format!("\"{key}\" isn't an object"));
+    }
+    let Some(existing) = servers.value.get(NAME) else {
+        let entry = json_entry(server, &unit, 2);
+        return Ok(Outcome::Added(jsonc::insert(
+            text,
+            &servers.value,
+            1,
+            NAME,
+            &entry,
+            &unit,
+        )));
+    };
+    let value = existing.value.to_value();
+    if runs(&value).as_ref() == Some(server) {
+        Ok(Outcome::Same)
+    } else if force {
+        Ok(Outcome::Replaced(jsonc::replace(
+            text,
+            existing,
+            &json_entry(server, &unit, 2),
+        )))
+    } else {
+        Ok(Outcome::Differs(differs(&value, server)))
+    }
+}
+
+/// The `tracepanel` server removed from a JSON config.
+pub fn json_uninstall(text: &str, key: &str) -> Result<Removal, String> {
+    if text.trim().is_empty() {
+        return Ok(Removal::Absent);
+    }
+    let root = jsonc::parse(text)?;
+    let Some(servers) = root.get(key) else {
+        return Ok(Removal::Absent);
+    };
+    let Some(index) = servers
+        .value
+        .members()
+        .and_then(|members| members.iter().position(|member| member.key == NAME))
+    else {
+        return Ok(Removal::Absent);
+    };
+    let text = jsonc::remove(text, &servers.value, index);
+    let left = jsonc::parse(&text)?.to_value();
+    let empty = serde_json::json!({ key: {} });
+    if left == empty {
+        Ok(Removal::Emptied)
+    } else {
+        Ok(Removal::Removed(text))
+    }
+}
+
+fn toml_error(text: &str, error: &toml_edit::TomlError) -> String {
+    let at = error.span().map_or(0, |span| span.start);
+    let before = &text[..at.min(text.len())];
+    let line = before.matches('\n').count() + 1;
+    let column = before.len() - before.rfind('\n').map_or(0, |at| at + 1) + 1;
+    format!(
+        "not valid TOML at line {line}, column {column}: {}",
+        error.message().trim()
+    )
+}
+
+fn toml_entry(server: &Server) -> toml_edit::Table {
+    let mut table = toml_edit::Table::new();
+    table.insert("command", toml_edit::value(server.command.as_str()));
+    let args: toml_edit::Array = server.args.iter().map(String::as_str).collect();
+    table.insert("args", toml_edit::value(args));
+    table
+}
+
+/// The server set up in Codex's `config.toml`, under `[mcp_servers.tracepanel]`.
+pub fn toml_install(text: Option<&str>, server: &Server, force: bool) -> Result<Outcome, String> {
+    let text = text.unwrap_or("");
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|error| toml_error(text, &error))?;
+    if !doc.contains_key("mcp_servers") {
+        let mut servers = toml_edit::Table::new();
+        servers.set_implicit(true);
+        doc.insert("mcp_servers", toml_edit::Item::Table(servers));
+    }
+    let item = &mut doc["mcp_servers"];
+    let inline = item.is_inline_table();
+    let servers = item
+        .as_table_like_mut()
+        .ok_or("mcp_servers isn't a table")?;
+    let replace = match servers.get(NAME) {
+        None => false,
+        Some(existing) => {
+            let existing = existing
+                .as_table_like()
+                .ok_or("mcp_servers.tracepanel isn't a table")?;
+            let value = serde_json::json!({
+                "command": existing.get("command").and_then(toml_edit::Item::as_str),
+                "args": existing.get("args").and_then(toml_edit::Item::as_array).map(|args| {
+                    args.iter().map(|arg| arg.as_str()).collect::<Vec<_>>()
+                }),
+            });
+            let value = match value {
+                serde_json::Value::Object(mut map) => {
+                    map.retain(|_, value| !value.is_null());
+                    serde_json::Value::Object(map)
+                }
+                value => value,
+            };
+            if runs(&value).as_ref() == Some(server) {
+                return Ok(Outcome::Same);
+            }
+            if !force {
+                return Ok(Outcome::Differs(differs(&value, server)));
+            }
+            true
+        }
+    };
+    let entry = toml_entry(server);
+    if inline {
+        servers.insert(
+            NAME,
+            toml_edit::Item::Value(toml_edit::Value::InlineTable(entry.into_inline_table())),
+        );
+    } else {
+        servers.insert(NAME, toml_edit::Item::Table(entry));
+    }
+    let mut text = doc.to_string();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    Ok(if replace {
+        Outcome::Replaced(text)
+    } else {
+        Outcome::Added(text)
+    })
+}
+
+/// The `[mcp_servers.tracepanel]` server removed from Codex's `config.toml`.
+pub fn toml_uninstall(text: &str) -> Result<Removal, String> {
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|error| toml_error(text, &error))?;
+    let Some(servers) = doc
+        .get_mut("mcp_servers")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
+        return Ok(Removal::Absent);
+    };
+    if servers.remove(NAME).is_none() {
+        return Ok(Removal::Absent);
+    }
+    if servers.is_empty() {
+        doc.remove("mcp_servers");
+    }
+    let text = doc.to_string();
+    Ok(if text.trim().is_empty() {
+        Removal::Emptied
+    } else {
+        Removal::Removed(text)
+    })
+}
+
+/// The instructions block with its markers.
+fn block() -> String {
+    format!("{START}\n{INSTRUCTIONS}\n{END}")
+}
+
+/// Where the block is: from its start marker to past its end marker; none, or an error for a marker alone.
+fn find_block(text: &str) -> Result<Option<(usize, usize)>, String> {
+    match (text.find(START), text.find(END)) {
+        (None, None) => Ok(None),
+        (Some(start), Some(end)) if start < end => Ok(Some((start, end + END.len()))),
+        _ => Err(format!(
+            "has {START} and {END} out of order or one alone; fix them by hand"
+        )),
+    }
+}
+
+/// The instructions block added at the end of a Markdown file, or updated where it is.
+pub fn block_install(text: Option<&str>) -> Result<Outcome, String> {
+    let block = block();
+    let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
+        return Ok(Outcome::Added(block + "\n"));
+    };
+    match find_block(text)? {
+        Some((start, end)) if text[start..end] == block => Ok(Outcome::Same),
+        Some((start, end)) => Ok(Outcome::Replaced(format!(
+            "{}{block}{}",
+            &text[..start],
+            &text[end..]
+        ))),
+        None => {
+            let text = text.trim_end_matches('\n');
+            Ok(Outcome::Added(format!("{text}\n\n{block}\n")))
+        }
+    }
+}
+
+/// The instructions block removed, with the blank line it was set apart by.
+pub fn block_uninstall(text: &str) -> Result<Removal, String> {
+    let Some((start, end)) = find_block(text)? else {
+        return Ok(Removal::Absent);
+    };
+    let before = &text[..start];
+    let after = text[end..].strip_prefix('\n').unwrap_or(&text[end..]);
+    let text = if after.trim().is_empty() {
+        let before = before.trim_end_matches('\n');
+        if before.is_empty() {
+            String::new()
+        } else {
+            format!("{before}\n")
+        }
+    } else if before.is_empty() || before.ends_with("\n\n") {
+        format!("{before}{}", after.strip_prefix('\n').unwrap_or(after))
+    } else {
+        format!("{before}{after}")
+    };
+    Ok(if text.trim().is_empty() {
+        Removal::Emptied
+    } else {
+        Removal::Removed(text)
+    })
+}
+
+/// The clients whose files the project has, with the file that told.
+fn detect(root: &Path) -> Vec<(Client, &'static str)> {
+    ALL.iter()
+        .filter_map(|client| {
+            let sign = client
+                .signs()
+                .iter()
+                .find(|sign| root.join(sign).exists())?;
+            Some((*client, *sign))
+        })
+        .collect()
+}
+
+fn read(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn write(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    std::fs::write(path, text).map_err(|error| error.to_string())
+}
+
+/// The file removed, and its directory when that is a client's own (`.cursor/`) and now empty.
+fn delete(root: &Path, file: &str) -> Result<(), String> {
+    let path = root.join(file);
+    std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+    if let Some(dir) = Path::new(file)
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty() && *dir != Path::new(".claude"))
+    {
+        // Only when empty: remove_dir refuses otherwise.
+        let _ = std::fs::remove_dir(root.join(dir));
+    }
+    Ok(())
+}
+
+/// The one-line form of what an install wrote, for the output.
+fn written(client: Client, server: &Server) -> String {
+    let args = json_args(server);
+    let command = serde_json::Value::from(server.command.as_str());
+    match client {
+        Client::Codex => format!("[mcp_servers.{NAME}] command = {command}, args = {args}"),
+        _ => format!(
+            "\"{}\": {{ \"{NAME}\": {{\"type\": \"stdio\", \"command\": {command}, \"args\": {args}}} }}",
+            client.servers_key()
+        ),
+    }
+}
+
+/// The instruction files. `AGENTS.md`, which the other clients read, and Claude Code too while the project has no
+/// `CLAUDE.md`; and the `CLAUDE.md` there is, unless it imports `AGENTS.md`. For Claude Code alone with a `CLAUDE.md`
+/// and no `AGENTS.md`, no new `AGENTS.md`.
+fn instruction_files(root: &Path, clients: &[Client], out: &mut impl Write) -> Vec<&'static str> {
+    let mut files = Vec::new();
+    let claude = ["CLAUDE.md", ".claude/CLAUDE.md"]
+        .into_iter()
+        .find(|file| root.join(file).is_file());
+    let only_claude = clients.iter().all(|client| *client == Client::Claude);
+    if !(only_claude && claude.is_some()) || root.join("AGENTS.md").is_file() {
+        files.push("AGENTS.md");
+    }
+    if let Some(claude) = claude {
+        let text = std::fs::read_to_string(root.join(claude)).unwrap_or_default();
+        if text.contains("@AGENTS.md") {
+            if !files.contains(&"AGENTS.md") {
+                files.push("AGENTS.md");
+            }
+            let _ = writeln!(
+                out,
+                "{claude}: imports AGENTS.md, which has the instructions"
+            );
+        } else {
+            files.push(claude);
+        }
+    }
+    files
+}
+
+/// Runs `mcp install` or `mcp uninstall` in the project at `root`, saying what it does on `out`. False when a file
+/// couldn't be set up: one it can't read, or a `tracepanel` server that differs without `--force`.
+pub fn run(options: &Options, root: &Path, exe: &Path, out: &mut impl Write) -> bool {
+    if options.uninstall {
+        uninstall(options, root, out)
+    } else {
+        install(options, root, &server(options, on_path(), exe), out)
+    }
+}
+
+fn install(
+    options: &Options,
+    root: &Path,
+    (server, why): &(Server, String),
+    out: &mut impl Write,
+) -> bool {
+    let _ = writeln!(out, "Command: {} ({why})", server.line());
+    let clients = match &options.clients {
+        Some(clients) => clients.clone(),
+        None => {
+            let found = detect(root);
+            if found.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "No coding agent's files here: setting up Claude Code. For others: \
+                     tracepanel-agent mcp install --client cursor, vscode, codex or all"
+                );
+                vec![Client::Claude]
+            } else {
+                let names: Vec<String> = found
+                    .iter()
+                    .map(|(client, sign)| {
+                        let slash = if root.join(sign).is_dir() { "/" } else { "" };
+                        format!("{} ({sign}{slash})", client.name())
+                    })
+                    .collect();
+                let _ = writeln!(out, "Found: {}", names.join(", "));
+                found.into_iter().map(|(client, _)| client).collect()
+            }
+        }
+    };
+    let mut ok = true;
+    for client in &clients {
+        let file = client.file();
+        let path = root.join(file);
+        let outcome = read(&path).and_then(|text| match client {
+            Client::Codex => toml_install(text.as_deref(), server, options.force),
+            _ => json_install(text.as_deref(), client.servers_key(), server, options.force),
+        });
+        let name = client.name();
+        match outcome {
+            Ok(Outcome::Added(text)) | Ok(Outcome::Replaced(text))
+                if write(&path, &text).is_err() =>
+            {
+                let _ = writeln!(out, "{file}: couldn't write it");
+                ok = false;
+            }
+            Ok(Outcome::Added(_)) => {
+                let _ = writeln!(
+                    out,
+                    "{file}: added for {name}\n  {}",
+                    written(*client, server)
+                );
+            }
+            Ok(Outcome::Replaced(_)) => {
+                let _ = writeln!(
+                    out,
+                    "{file}: replaced \"{NAME}\" for {name} (--force)\n  {}",
+                    written(*client, server)
+                );
+            }
+            Ok(Outcome::Same) => {
+                let _ = writeln!(out, "{file}: already set up for {name}");
+            }
+            Ok(Outcome::Differs(what)) => {
+                let _ = writeln!(out, "{file}: left as is: {what}; --force replaces it");
+                ok = false;
+            }
+            Err(error) => {
+                let _ = writeln!(out, "{file}: left as is: {error}");
+                ok = false;
+            }
+        }
+    }
+    if options.instructions {
+        for file in instruction_files(root, &clients, out) {
+            let path = root.join(file);
+            match read(&path).and_then(|text| block_install(text.as_deref())) {
+                Ok(Outcome::Added(text)) | Ok(Outcome::Replaced(text))
+                    if write(&path, &text).is_err() =>
+                {
+                    let _ = writeln!(out, "{file}: couldn't write it");
+                    ok = false;
+                }
+                Ok(Outcome::Added(_)) => {
+                    let _ = writeln!(
+                        out,
+                        "{file}: added the instructions, between {START} and {END}"
+                    );
+                }
+                Ok(Outcome::Replaced(_)) => {
+                    let _ = writeln!(out, "{file}: updated the instructions");
+                }
+                Ok(Outcome::Same | Outcome::Differs(_)) => {
+                    let _ = writeln!(out, "{file}: the instructions are up to date");
+                }
+                Err(error) => {
+                    let _ = writeln!(out, "{file}: left as is: {error}");
+                    ok = false;
+                }
+            }
+        }
+    }
+    if clients.contains(&Client::Claude) {
+        let _ = writeln!(
+            out,
+            "Claude Code asks to approve the servers in .mcp.json the first time it starts here."
+        );
+    }
+    if clients.contains(&Client::Codex) {
+        let _ = writeln!(
+            out,
+            "Codex reads .codex/config.toml only in a project you trust."
+        );
+    }
+    ok
+}
+
+fn uninstall(options: &Options, root: &Path, out: &mut impl Write) -> bool {
+    let clients = options.clients.clone().unwrap_or(ALL.to_vec());
+    // The client whose config each file is; none for the instructions.
+    let mut files: Vec<(&str, Option<Client>)> = clients
+        .iter()
+        .map(|client| (client.file(), Some(*client)))
+        .collect();
+    if options.instructions {
+        for file in ["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"] {
+            files.push((file, None));
+        }
+    }
+    let (mut ok, mut any) = (true, false);
+    for (file, client) in files {
+        let path = root.join(file);
+        let outcome = match (read(&path), client) {
+            (Ok(None), _) => continue,
+            (Ok(Some(text)), Some(Client::Codex)) => toml_uninstall(&text),
+            (Ok(Some(text)), Some(client)) => json_uninstall(&text, client.servers_key()),
+            (Ok(Some(text)), None) => block_uninstall(&text),
+            (Err(error), _) => Err(error),
+        };
+        let what = if file.ends_with(".md") {
+            "the instructions".to_owned()
+        } else {
+            format!("\"{NAME}\"")
+        };
+        match outcome {
+            Ok(Removal::Absent) => {}
+            Ok(Removal::Removed(text)) => {
+                any = true;
+                match write(&path, &text) {
+                    Ok(()) => {
+                        let _ = writeln!(out, "{file}: removed {what}");
+                    }
+                    Err(error) => {
+                        let _ = writeln!(out, "{file}: couldn't write it: {error}");
+                        ok = false;
+                    }
+                }
+            }
+            Ok(Removal::Emptied) => {
+                any = true;
+                match delete(root, file) {
+                    Ok(()) => {
+                        let _ = writeln!(
+                            out,
+                            "{file}: removed {what}; nothing else was left, so the file too"
+                        );
+                    }
+                    Err(error) => {
+                        let _ = writeln!(out, "{file}: couldn't remove it: {error}");
+                        ok = false;
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = writeln!(out, "{file}: left as is: {error}");
+                ok = false;
+            }
+        }
+    }
+    if !any && ok {
+        let _ = writeln!(
+            out,
+            "Nothing to remove: no Tracepanel server or instructions here"
+        );
+    }
+    ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent() -> Server {
+        Server {
+            command: "tracepanel-agent".into(),
+            args: vec!["mcp".into()],
+        }
+    }
+
+    fn uv() -> Server {
+        Server {
+            command: "uv".into(),
+            args: vec!["run".into(), "tracepanel".into(), "mcp".into()],
+        }
+    }
+
+    fn text(outcome: Outcome) -> String {
+        match outcome {
+            Outcome::Added(text) | Outcome::Replaced(text) => text,
+            outcome => panic!("no text: {outcome:?}"),
+        }
+    }
+
+    const CLAUDE: &str = r#"{
+  "mcpServers": {
+    "tracepanel": {
+      "type": "stdio",
+      "command": "tracepanel-agent",
+      "args": ["mcp"]
+    }
+  }
+}
+"#;
+
+    #[test]
+    fn json_into_no_file() {
+        assert_eq!(
+            json_install(None, "mcpServers", &agent(), false),
+            Ok(Outcome::Added(CLAUDE.into()))
+        );
+        assert_eq!(
+            json_install(Some(" \n"), "servers", &agent(), false),
+            Ok(Outcome::Added(CLAUDE.replace("mcpServers", "servers")))
+        );
+    }
+
+    #[test]
+    fn json_next_to_other_servers_and_keys() {
+        let before = r#"{
+    // Ours.
+    "servers": {
+        "github": {"type": "http", "url": "https://api.githubcopilot.com/mcp/"},
+    },
+    "inputs": []
+}
+"#;
+        let after = r#"{
+    // Ours.
+    "servers": {
+        "github": {"type": "http", "url": "https://api.githubcopilot.com/mcp/"},
+        "tracepanel": {
+            "type": "stdio",
+            "command": "tracepanel-agent",
+            "args": ["mcp"]
+        },
+    },
+    "inputs": []
+}
+"#;
+        assert_eq!(
+            json_install(Some(before), "servers", &agent(), false),
+            Ok(Outcome::Added(after.into()))
+        );
+
+        assert_eq!(
+            json_uninstall(after, "servers"),
+            Ok(Removal::Removed(before.into()))
+        );
+    }
+
+    #[test]
+    fn json_without_its_servers_key() {
+        let before = "{\n  \"theme\": \"dark\"\n}\n";
+        let after = r#"{
+  "theme": "dark",
+  "mcpServers": {
+    "tracepanel": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "tracepanel", "mcp"]
+    }
+  }
+}
+"#;
+        assert_eq!(
+            json_install(Some(before), "mcpServers", &uv(), false),
+            Ok(Outcome::Added(after.into()))
+        );
+
+        assert_eq!(
+            json_uninstall(after, "mcpServers"),
+            Ok(Removal::Removed(
+                "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {}\n}\n".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn json_with_tracepanel_already() {
+        let same = r#"{"mcpServers": {"tracepanel": {"command": "tracepanel-agent", "args": ["mcp"], "env": {}}}}"#;
+        assert_eq!(
+            json_install(Some(same), "mcpServers", &agent(), false),
+            Ok(Outcome::Same)
+        );
+
+        let other = r#"{"mcpServers": {"a": {"command": "a"}, "tracepanel": {"command": "uv", "args": ["run", "tracepanel", "mcp"]}}}"#;
+        assert_eq!(
+            json_install(Some(other), "mcpServers", &agent(), false),
+            Ok(Outcome::Differs(
+                "its \"tracepanel\" runs `uv run tracepanel mcp`, not `tracepanel-agent mcp`"
+                    .into()
+            ))
+        );
+        assert_eq!(
+            json_install(Some(other), "mcpServers", &agent(), true),
+            Ok(Outcome::Replaced(
+                r#"{"mcpServers": {"a": {"command": "a"}, "tracepanel": {
+      "type": "stdio",
+      "command": "tracepanel-agent",
+      "args": ["mcp"]
+    }}}"#
+                    .into()
+            ))
+        );
+
+        let remote =
+            r#"{"servers": {"tracepanel": {"type": "http", "url": "http://127.0.0.1:8765/mcp"}}}"#;
+        assert_eq!(
+            json_install(Some(remote), "servers", &agent(), false),
+            Ok(Outcome::Differs(
+                "its \"tracepanel\" is at \"http://127.0.0.1:8765/mcp\", not `tracepanel-agent mcp`"
+                    .into()
+            ))
+        );
+    }
+
+    #[test]
+    fn json_that_isnt() {
+        assert_eq!(
+            json_install(Some("{\"mcpServers\": {\n"), "mcpServers", &agent(), false),
+            Err("not valid JSON at line 2, column 1: a key or } expected".into())
+        );
+        assert_eq!(
+            json_install(Some("[]"), "mcpServers", &agent(), false),
+            Err("not a JSON object".into())
+        );
+        assert_eq!(
+            json_install(Some(r#"{"mcpServers": []}"#), "mcpServers", &agent(), false),
+            Err("\"mcpServers\" isn't an object".into())
+        );
+
+        assert_eq!(
+            json_uninstall("{\"mcpServers\": {,}}", "mcpServers"),
+            Err("not valid JSON at line 1, column 17: a key or } expected".into())
+        );
+    }
+
+    #[test]
+    fn json_uninstall_leaves_the_rest() {
+        assert_eq!(json_uninstall(CLAUDE, "mcpServers"), Ok(Removal::Emptied));
+        assert_eq!(json_uninstall(CLAUDE, "servers"), Ok(Removal::Absent));
+        assert_eq!(json_uninstall("", "servers"), Ok(Removal::Absent));
+
+        let first = r#"{"mcpServers": {"tracepanel": {"command": "x"}, "a": {"command": "a"}}}"#;
+        assert_eq!(
+            json_uninstall(first, "mcpServers"),
+            Ok(Removal::Removed(
+                r#"{"mcpServers": {"a": {"command": "a"}}}"#.into()
+            ))
+        );
+    }
+
+    const CODEX: &str = "[mcp_servers.tracepanel]
+command = \"tracepanel-agent\"
+args = [\"mcp\"]
+";
+
+    #[test]
+    fn toml_into_no_file() {
+        assert_eq!(
+            toml_install(None, &agent(), false),
+            Ok(Outcome::Added(CODEX.into()))
+        );
+    }
+
+    #[test]
+    fn toml_next_to_other_servers_and_keys() {
+        let before = "# Codex.
+model = \"gpt-5\" # the default
+
+[mcp_servers.github]
+url = \"https://api.githubcopilot.com/mcp/\"
+
+[profiles.fast]
+model = \"gpt-5-mini\"
+";
+        let after = "# Codex.
+model = \"gpt-5\" # the default
+
+[mcp_servers.github]
+url = \"https://api.githubcopilot.com/mcp/\"
+
+[mcp_servers.tracepanel]
+command = \"tracepanel-agent\"
+args = [\"mcp\"]
+
+[profiles.fast]
+model = \"gpt-5-mini\"
+";
+        assert_eq!(
+            toml_install(Some(before), &agent(), false),
+            Ok(Outcome::Added(after.into()))
+        );
+
+        assert_eq!(toml_uninstall(after), Ok(Removal::Removed(before.into())));
+    }
+
+    #[test]
+    fn toml_inline_servers() {
+        let before = "mcp_servers = { github = { url = \"https://example.com/mcp\" } }\n";
+        let after = text(toml_install(Some(before), &agent(), false).unwrap());
+
+        assert_eq!(
+            after,
+            "mcp_servers = { github = { url = \"https://example.com/mcp\" } , tracepanel = { command = \"tracepanel-agent\", args = [\"mcp\"] } }\n"
+        );
+
+        assert_eq!(toml_uninstall(&after), Ok(Removal::Removed(before.into())));
+    }
+
+    #[test]
+    fn toml_with_tracepanel_already() {
+        let same = "[mcp_servers.tracepanel]\ncommand = \"tracepanel-agent\"\nargs = [\"mcp\"]\n\n[mcp_servers.tracepanel.env]\nA = \"1\"\n";
+        assert_eq!(toml_install(Some(same), &agent(), false), Ok(Outcome::Same));
+
+        let other = "[mcp_servers.tracepanel]\ncommand = \"tracepanel\"\nargs = [\"mcp\"]\n";
+        assert_eq!(
+            toml_install(Some(other), &agent(), false),
+            Ok(Outcome::Differs(
+                "its \"tracepanel\" runs `tracepanel mcp`, not `tracepanel-agent mcp`".into()
+            ))
+        );
+        assert_eq!(
+            toml_install(Some(other), &agent(), true),
+            Ok(Outcome::Replaced(CODEX.into()))
+        );
+    }
+
+    #[test]
+    fn toml_that_isnt() {
+        assert_eq!(
+            toml_install(Some("model = \"gpt-5\"\n[mcp_servers\n"), &agent(), false),
+            Err("not valid TOML at line 2, column 13: unclosed table, expected `]`".into())
+        );
+        assert_eq!(
+            toml_install(Some("mcp_servers = 1\n"), &agent(), false),
+            Err("mcp_servers isn't a table".into())
+        );
+        assert_eq!(
+            toml_install(Some("mcp_servers.tracepanel = 1\n"), &agent(), false),
+            Err("mcp_servers.tracepanel isn't a table".into())
+        );
+    }
+
+    #[test]
+    fn toml_uninstall_leaves_the_rest() {
+        assert_eq!(toml_uninstall(CODEX), Ok(Removal::Emptied));
+        assert_eq!(toml_uninstall("model = \"o3\"\n"), Ok(Removal::Absent));
+    }
+
+    #[test]
+    fn the_block_inserted_updated_and_removed() {
+        let block = block();
+        assert_eq!(block.lines().count(), 23);
+
+        assert_eq!(
+            block_install(None),
+            Ok(Outcome::Added(format!("{block}\n")))
+        );
+
+        let before = "# Project\n\nRun the tests with `make test`.\n";
+        let after = format!("{before}\n{block}\n");
+        assert_eq!(
+            block_install(Some(before)),
+            Ok(Outcome::Added(after.clone()))
+        );
+        assert_eq!(block_install(Some(&after)), Ok(Outcome::Same));
+
+        let old = format!("# Project\n\n{START}\nOld words.\n{END}\n\nMore.\n");
+        let updated = format!("# Project\n\n{block}\n\nMore.\n");
+        assert_eq!(
+            block_install(Some(&old)),
+            Ok(Outcome::Replaced(updated.clone()))
+        );
+
+        assert_eq!(block_uninstall(&after), Ok(Removal::Removed(before.into())));
+        assert_eq!(
+            block_uninstall(&updated),
+            Ok(Removal::Removed("# Project\n\nMore.\n".into()))
+        );
+        assert_eq!(block_uninstall(&format!("{block}\n")), Ok(Removal::Emptied));
+        assert_eq!(block_uninstall(before), Ok(Removal::Absent));
+    }
+
+    #[test]
+    fn a_marker_alone() {
+        let error = format!("has {START} and {END} out of order or one alone; fix them by hand");
+        assert_eq!(
+            block_install(Some(&format!("a\n{START}\nb\n"))),
+            Err(error.clone())
+        );
+        assert_eq!(block_uninstall(&format!("{END}\n{START}\n")), Err(error));
+    }
+
+    #[test]
+    fn the_command() {
+        assert_eq!(
+            split_command(r#"npx  @tracepanel/js mcp"#),
+            Ok(vec!["npx".into(), "@tracepanel/js".into(), "mcp".into()])
+        );
+        assert_eq!(
+            split_command(r#"'/Program Files/agent' "mcp" a\ b"#),
+            Ok(vec![
+                "/Program Files/agent".into(),
+                "mcp".into(),
+                "a b".into()
+            ])
+        );
+        assert_eq!(split_command("  "), Err("--command needs a command".into()));
+        assert_eq!(
+            split_command("'a"),
+            Err("--command has a ' that doesn't close".into())
+        );
+
+        let options = Options {
+            uninstall: false,
+            clients: None,
+            command: None,
+            force: false,
+            instructions: true,
+            dir: Some(".tp".into()),
+            values: true,
+        };
+        assert_eq!(
+            server(&options, true, Path::new("/opt/tracepanel-agent")),
+            (
+                Server {
+                    command: "tracepanel-agent".into(),
+                    args: vec![
+                        "mcp".into(),
+                        "--dir".into(),
+                        ".tp".into(),
+                        "--values".into()
+                    ],
+                },
+                "tracepanel-agent is on PATH".into()
+            )
+        );
+        assert_eq!(
+            server(
+                &Options {
+                    dir: None,
+                    values: false,
+                    ..options
+                },
+                false,
+                Path::new("/opt/tracepanel-agent")
+            ),
+            (
+                Server {
+                    command: "/opt/tracepanel-agent".into(),
+                    args: vec!["mcp".into()],
+                },
+                "tracepanel-agent isn't on PATH: the full path to this one".into()
+            )
+        );
+    }
+
+    #[test]
+    fn the_clients() {
+        assert_eq!(
+            parse_clients("cursor,claude,cursor"),
+            Ok(vec![Client::Cursor, Client::Claude])
+        );
+        assert_eq!(parse_clients("all"), Ok(ALL.to_vec()));
+        assert_eq!(
+            parse_clients("zed"),
+            Err("--client takes claude, cursor, vscode, codex or all, not zed".into())
+        );
+    }
+}

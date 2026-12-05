@@ -9,6 +9,8 @@
 
 #[cfg(all(target_arch = "arm", target_env = "musl"))]
 mod arm_eabi;
+mod install;
+mod jsonc;
 
 #[cfg(unix)]
 use sha1::{Digest, Sha1};
@@ -32,6 +34,8 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 const USAGE: &str = "usage: tracepanel-agent [--dir DIR] [--listen unix|tcp:HOST:PORT] [--serve HOST:PORT] \
                      [--otlp HOST:PORT|off] [--idle-exit SECONDS] [--record DIR] [--llm-prices FILE]
        tracepanel-agent mcp [--dir DIR] [--values]
+       tracepanel-agent mcp install [--client NAMES] [--command CMD] [--force] [--no-instructions] [--dir DIR] [--values]
+       tracepanel-agent mcp uninstall [--client NAMES] [--no-instructions]
        tracepanel-agent licenses
   --dir        the project's store directory (default .tracepanel)
   --listen     where SDKs connect: a unix socket (default; not on Windows) or TCP, e.g. tcp:127.0.0.1:0
@@ -46,6 +50,17 @@ const USAGE: &str = "usage: tracepanel-agent [--dir DIR] [--listen unix|tcp:HOST
 
   mcp          an MCP server on stdin and stdout, for AI coding agents: reads the store, compact
   --values     with mcp: show SQL parameters and local variables (secrets masked); off by default
+
+  mcp install  set the MCP server up in this project for coding agents: .mcp.json (Claude Code),
+               .cursor/mcp.json, .vscode/mcp.json, .codex/config.toml; keeps their other servers and
+               says what it wrote. Adds when to use the tools to AGENTS.md (and CLAUDE.md, if there is one)
+  --client     claude, cursor, vscode, codex or all, several with commas (default: those whose files
+               the project has, else claude)
+  --command    what the configs run, e.g. \"uv run tracepanel mcp\" (default: tracepanel-agent mcp, or this
+               agent's full path when tracepanel-agent isn't on PATH)
+  --force      replace a tracepanel server that runs something else
+  --no-instructions  leave AGENTS.md and CLAUDE.md alone
+  mcp uninstall      remove what mcp install added (default: from every client's config)
 
   licenses     print the agent's license and the notices of the code it is built from";
 
@@ -117,9 +132,18 @@ enum Command {
     Version,
     /// Print the licenses and notices the binary carries.
     Licenses,
+    /// `mcp install` or `mcp uninstall`.
+    McpInstall(install::Options),
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
+    let args: Vec<String> = args.into_iter().collect();
+    if let Some(at) = args
+        .windows(2)
+        .position(|pair| pair[0] == "mcp" && (pair[1] == "install" || pair[1] == "uninstall"))
+    {
+        return parse_install(&args[..at], &args[at + 1..]).map(Command::McpInstall);
+    }
     let mut options = Options {
         dir: PathBuf::from(".tracepanel"),
         listen: None,
@@ -187,6 +211,44 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     Ok(Command::Run(options))
 }
 
+/// `mcp install` and `mcp uninstall`: `before` holds the arguments ahead of `mcp` (`--dir`), `args` starts at the subcommand.
+fn parse_install(before: &[String], args: &[String]) -> Result<install::Options, String> {
+    let uninstall = args[0] == "uninstall";
+    let mut options = install::Options {
+        uninstall,
+        clients: None,
+        command: None,
+        force: false,
+        instructions: true,
+        dir: None,
+        values: false,
+    };
+    let mut args = before.iter().chain(&args[1..]);
+    while let Some(arg) = args.next() {
+        let mut value = |what: &str| args.next().ok_or_else(|| format!("{arg} needs {what}"));
+        match arg.as_str() {
+            "--client" => options.clients = Some(install::parse_clients(value("a client")?)?),
+            "--no-instructions" => options.instructions = false,
+            "--command" if !uninstall => {
+                options.command = Some(install::split_command(value("a command")?)?);
+            }
+            "--force" if !uninstall => options.force = true,
+            "--dir" if !uninstall => options.dir = Some(PathBuf::from(value("a directory")?)),
+            "--values" if !uninstall => options.values = true,
+            _ => {
+                return Err(format!(
+                    "mcp {} doesn't take {arg}",
+                    if uninstall { "uninstall" } else { "install" }
+                ));
+            }
+        }
+    }
+    if options.command.is_some() && (options.dir.is_some() || options.values) {
+        return Err("--dir and --values go into --command when it is given".into());
+    }
+    Ok(options)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match parse(std::env::args().skip(1)) {
@@ -203,6 +265,20 @@ async fn main() -> ExitCode {
             use std::io::Write;
             let _ = std::io::stdout().write_all(tracepanel_server::LICENSES.as_bytes());
             ExitCode::SUCCESS
+        }
+        Ok(Command::McpInstall(options)) => {
+            let (root, exe) = match (std::env::current_dir(), std::env::current_exe()) {
+                (Ok(root), Ok(exe)) => (root, exe),
+                (Err(error), _) | (_, Err(error)) => {
+                    eprintln!("tracepanel-agent mcp: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if install::run(&options, &root, &exe, &mut std::io::stdout()) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Ok(Command::Mcp { dir, values }) => {
             // stdout is the protocol's: nothing else is printed there.
@@ -848,6 +924,77 @@ mod tests {
                 dir: PathBuf::from(".tracepanel"),
                 values: false,
             })
+        );
+    }
+
+    #[test]
+    fn mcp_install_and_uninstall() {
+        let mut line =
+            args("mcp install --client cursor,codex --force --no-instructions --command");
+        line.push("uv run tracepanel mcp".into());
+        assert_eq!(
+            parse(line),
+            Ok(Command::McpInstall(install::Options {
+                uninstall: false,
+                clients: Some(vec![install::Client::Cursor, install::Client::Codex]),
+                command: Some(vec![
+                    "uv".into(),
+                    "run".into(),
+                    "tracepanel".into(),
+                    "mcp".into()
+                ]),
+                force: true,
+                instructions: false,
+                dir: None,
+                values: false,
+            }))
+        );
+        // --dir before mcp, as tracepanel's CLI puts it, goes into the command.
+        assert_eq!(
+            parse(args("--dir .tp mcp install --values")),
+            Ok(Command::McpInstall(install::Options {
+                uninstall: false,
+                clients: None,
+                command: None,
+                force: false,
+                instructions: true,
+                dir: Some(PathBuf::from(".tp")),
+                values: true,
+            }))
+        );
+        assert_eq!(
+            parse(args("mcp uninstall --client all")),
+            Ok(Command::McpInstall(install::Options {
+                uninstall: true,
+                clients: Some(vec![
+                    install::Client::Claude,
+                    install::Client::Cursor,
+                    install::Client::Vscode,
+                    install::Client::Codex,
+                ]),
+                command: None,
+                force: false,
+                instructions: true,
+                dir: None,
+                values: false,
+            }))
+        );
+
+        assert_eq!(
+            parse(args("mcp uninstall --force")),
+            Err("mcp uninstall doesn't take --force".into())
+        );
+        assert_eq!(
+            parse(args("mcp install --serve 127.0.0.1:0")),
+            Err("mcp install doesn't take --serve".into())
+        );
+        assert_eq!(
+            parse(args("mcp install --command tracepanel --values")),
+            Err("--dir and --values go into --command when it is given".into())
+        );
+        assert_eq!(
+            parse(args("mcp install --client")),
+            Err("--client needs a client".into())
         );
     }
 
