@@ -141,6 +141,7 @@ tracepanel-agent --serve 127.0.0.1:8765
 | `tracepanel-agent --serve HOST:PORT` | runs the agent and serves the console at that address |
 | `tracepanel-agent mcp` | runs the MCP server for AI coding agents |
 | `tracepanel-agent mcp install` | sets the MCP server up for the project's coding agents |
+| `tracepanel-agent check` | checks the traces against the project's budgets, for CI |
 | `tracepanel-agent licenses` | prints the agent's license and the notices of the code it is built from |
 | `tracepanel-agent --help` | lists the options, such as `--dir` for the store and `--otlp` |
 
@@ -215,6 +216,43 @@ chain of calls, one per app. The answers leave out SQL parameters and local
 variables unless you start the server with `--values`. The
 [AI coding agents](https://tracepanel.dev/docs/ai-agents) page lists the tools
 and the setup for each editor.
+
+`request` makes a GET request to your app and returns the response with the
+trace it left, so the coding agent reproduces a bug without a shell.
+`request_write` sends POST, PUT, PATCH and DELETE, and your editor asks you
+first. Both call the app on this machine only: the address the app's latest
+request came to, or `--app-url`, as in
+`tracepanel-agent mcp --app-url http://127.0.0.1:8000`.
+
+`check` answers `PASS` or `FAIL`, with a line per rule:
+
+```text
+FAIL  GET /api/products: 3 of 4 rules broken
+  FAIL new issue: N+1: 24 similar queries · SELECT shop_review at shop/api.py:40
+  FAIL sql 74 > 10 (budget GET /api/*)
+  FAIL time 182 ms (baseline 31 ms, +487%)
+```
+
+It holds each endpoint to no errors and no new issues since its previous
+trace. `baseline_save` keeps each endpoint's time, SQL per call and issues in
+`.tracepanel/`, and `check` then fails what got worse. Budgets go in
+`tracepanel.toml` in the project's root, committed with the code:
+
+```toml
+[budgets."GET /api/*"]
+sql_max = 10
+time_max_ms = 200
+
+[budgets."task shop.tasks.*"]
+no_new_issues = false
+```
+
+A pattern is a method and a path, a path alone, a kind and a name (`task`,
+`command`), or `*`. A `*` matches anything. The most specific pattern wins.
+Python projects may keep them as `[tool.tracepanel.budgets]` in
+`pyproject.toml`. In CI, run the tests, then `tracepanel-agent check
+--budgets --format github`. It exits 1 when a rule is broken and annotates
+the lines the issues point at.
 
 ## Privacy
 
