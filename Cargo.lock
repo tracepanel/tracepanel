@@ -2132,9 +2132,11 @@ dependencies = [
  "rmcp",
  "serde_json",
  "tokio",
+ "toml_edit",
  "tracepanel-analysis",
  "tracepanel-protocol",
  "tracepanel-store-local",
+ "ureq",
 ]
 
 [[package]]

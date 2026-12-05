@@ -17,7 +17,7 @@ const VERSIONS: [&str; 5] = [
     "2025-11-25",
     "2026-07-28",
 ];
-const TOOLS: [&str; 10] = [
+const TOOLS: [&str; 14] = [
     "find_traces",
     "get_trace",
     "get_profile",
@@ -28,6 +28,10 @@ const TOOLS: [&str; 10] = [
     "list_endpoints",
     "list_calls",
     "search_logs",
+    "request",
+    "request_write",
+    "check",
+    "baseline_save",
 ];
 
 fn example(name: &str) -> Value {
@@ -310,14 +314,25 @@ async fn a_line_that_is_not_json_is_skipped() {
 }
 
 #[tokio::test]
-async fn every_tool_only_reads_and_says_what_it_takes() {
+async fn every_tool_says_what_it_changes_and_takes() {
     let server = Server::new(store("tools", &[]), false);
     let replies = exchange(&server, &[modern(1, "tools/list", json!({}))]).await;
 
     for tool in replies[0]["result"]["tools"].as_array().unwrap() {
+        let annotations = match tool["name"].as_str().unwrap() {
+            // The client asks its user before it sends what changes the app's data.
+            "request_write" => json!({
+                "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false,
+            }),
+            "baseline_save" => json!({
+                "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false,
+            }),
+            _ => json!({"readOnlyHint": true, "openWorldHint": false}),
+        };
+        assert_eq!(tool["annotations"], annotations, "{}", tool["name"]);
         assert_eq!(
-            tool["annotations"],
-            json!({"readOnlyHint": true, "openWorldHint": false}),
+            tool.get("outputSchema").is_some(),
+            ["find_traces", "compare_traces", "check"].contains(&tool["name"].as_str().unwrap()),
             "{}",
             tool["name"]
         );
@@ -1592,4 +1607,510 @@ async fn get_trace_says_which_calls_went_to_hosts_that_send_no_traces() {
 
     // Ended a moment ago: its trace may still come.
     assert!(!fresh.contains("not traced"), "{fresh}");
+}
+
+/// A tool's whole result: its text, `isError` and `structuredContent`.
+async fn tool_result(server: &Server, name: &str, arguments: Value) -> Value {
+    let replies = exchange(
+        server,
+        &[modern(
+            1,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )],
+    )
+    .await;
+    replies[0]["result"].clone()
+}
+
+#[tokio::test]
+async fn compare_and_find_give_json_too() {
+    let server = Server::new(store("structured", &examples()), false);
+
+    let compared = tool_result(
+        &server,
+        "compare_traces",
+        json!({"before": N_PLUS_ONE, "after": FIXED}),
+    )
+    .await;
+    let found = tool_result(
+        &server,
+        "find_traces",
+        json!({"query": "trace:01M4GPC3BF07PDY3T2QJEPN5YZ"}),
+    )
+    .await;
+
+    let structured = &compared["structuredContent"];
+    assert_eq!(
+        (&structured["before"], &structured["after"]),
+        (
+            &json!({"id": N_PLUS_ONE, "duration_us": 27637, "sql": 151, "status": "ok", "issues": 3}),
+            &json!({"id": FIXED, "duration_us": 6032, "sql": 2, "status": "ok", "issues": 0}),
+        )
+    );
+    assert_eq!(
+        structured["issues"]["fixed"][0],
+        json!({
+            "fingerprint": "3e55c87ed325564b",
+            "kind": "n+1",
+            "title": "N+1: 50 similar queries · SELECT auth_user",
+            "culprit": "blog/post_list.html (rendered from blog/views.py:28 in post_list)",
+        })
+    );
+    assert_eq!(
+        (
+            structured["issues"]["fixed"].as_array().unwrap().len(),
+            &structured["issues"]["new"],
+            &structured["issues"]["still"]
+        ),
+        (3, &json!([]), &json!([]))
+    );
+    assert_eq!(
+        structured["statements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| (
+                change["before"].as_i64().unwrap(),
+                change["after"].as_i64().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [(50, 0), (50, 0), (50, 0), (1, 0), (0, 1), (0, 1)]
+    );
+    assert!(
+        compared["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("before  01M4GPC1BHG83SW8X460V23TM0")
+    );
+
+    let mut traces = found["structuredContent"]["traces"].clone();
+    traces[0]["start_us"] = json!("<start>");
+    assert_eq!(
+        traces,
+        json!([{
+            "id": ERROR, "kind": "http", "name": "GET /error/", "method": "GET", "path": "/error/",
+            "route": "/error/", "status": "error", "http_status": 500, "duration_us": 29153, "sql": 1,
+            "issue_kinds": ["error"], "start_us": "<start>",
+        }])
+    );
+}
+
+/// The store of a project with these files in its root: `<root>/.tracepanel`.
+fn project(name: &str, files: &[(&str, &str)], docs: &[Value]) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("tracepanel-mcp-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join(".tracepanel");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, text) in files {
+        std::fs::write(root.join(file), text).unwrap();
+    }
+    write(&dir, docs);
+    dir
+}
+
+/// The fixed list's trace, as if `GET /` were fixed: the same endpoint, later.
+fn fixed_root(id: &str) -> Value {
+    let mut fixed = example("python-django-fixed.json");
+    let later = example("python-django-n-plus-one.json")["start"]
+        .as_i64()
+        .unwrap()
+        + 1_000_000;
+    let shift = later - fixed["start"].as_i64().unwrap();
+    fixed["id"] = json!(id);
+    fixed["start"] = json!(later);
+    fixed["name"] = json!("GET /");
+    fixed["attrs"]["http.path"] = json!("/");
+    fixed["attrs"]["http.route"] = json!("/");
+    for span in fixed["spans"].as_array_mut().unwrap() {
+        span["start"] = json!(span["start"].as_i64().unwrap() + shift);
+    }
+    for log in fixed["logs"].as_array_mut().unwrap() {
+        log["time"] = json!(log["time"].as_i64().unwrap() + shift);
+    }
+    fixed
+}
+
+#[tokio::test]
+async fn check_says_pass_or_fail_with_a_line_per_rule() {
+    let server = Server::new(store("check-rules", &examples()), false);
+
+    let failed = tool_result(
+        &server,
+        "check",
+        json!({"trace": N_PLUS_ONE, "rules": {"sql_max": 10, "time_max_ms": 100}}),
+    )
+    .await;
+
+    assert_eq!(
+        failed["content"][0]["text"],
+        "FAIL  GET /: 2 of 4 rules broken
+
+01M4GPC1BHG83SW8X460V23TM0  GET / → 200 · 28 ms · 151 SQL (3 ms) · view blog.views.post_list
+  ok   no errors
+  FAIL new issue: N+1: 50 similar queries · SELECT auth_user at blog/post_list.html (rendered from blog/views.py:28 in post_list)
+  FAIL new issue: N+1: 50 similar queries · SELECT blog_category at blog/post_list.html (rendered from blog/views.py:28 in post_list)
+  FAIL new issue: N+1: 50 similar queries · SELECT blog_tag at blog/post_list.html (rendered from blog/views.py:28 in post_list)
+  FAIL sql 151 > 10 (rules)
+  ok   time 28 ms ≤ 100 ms (rules)
+
+rules: the ones given; no errors and no new issues unless set false"
+    );
+    assert_eq!(failed["isError"], false);
+    assert_eq!(failed["structuredContent"]["verdict"], "FAIL");
+    assert_eq!(
+        failed["structuredContent"]["endpoints"][0]["results"][4],
+        json!({"rule": "sql_max", "status": "fail", "text": "sql 151 > 10 (rules)", "trace": N_PLUS_ONE})
+    );
+
+    assert_eq!(
+        tool(&server, "check", json!({"query": "route:/error/"})).await,
+        (
+            "FAIL  GET /error/: 2 of 2 rules broken
+
+01M4GPC3BF07PDY3T2QJEPN5YZ  GET /error/ → 500 · 29 ms · 1 SQL (54 µs) · view blog.views.error
+  FAIL error: 500 · ZeroDivisionError: division by zero at blog/views.py:79 in error
+  FAIL new issue: ZeroDivisionError: division by zero at blog/views.py:79 in error
+
+rules: no errors, no new issues; no budgets ([budgets] in tracepanel.toml); no baseline (baseline_save keeps one)"
+                .to_owned(),
+            false
+        )
+    );
+}
+
+#[tokio::test]
+async fn check_against_the_budgets_and_the_baseline() {
+    let budgets = "[budgets.\"GET /\"]\nsql_max = 10\ntime_max_ms = 100\n";
+    let dir = project(
+        "check-baseline",
+        &[("tracepanel.toml", budgets)],
+        &[example("python-django-n-plus-one.json")],
+    );
+    let server = Server::new(dir.clone(), false);
+    let file = dir.parent().unwrap().join("tracepanel.toml");
+
+    let (saved, _) = tool(&server, "baseline_save", json!({"query": "route:/"})).await;
+    let (before, _) = tool(&server, "check", json!({"query": "route:/"})).await;
+    write(&dir, &[fixed_root("01M4GPC1ESW50X1ZHJJ3ZNP7V1")]);
+    let after = tool_result(&server, "check", json!({"query": "route:/"})).await;
+
+    assert_eq!(
+        saved,
+        format!(
+            "baseline saved to {}: 1 endpoint from 1 trace
+GET / · 1 call · p50 28 ms · 151 SQL per call · 3 issues
+
+check compares with it: slower than 2× its p50 (and by 50 ms), more SQL per call, issues it doesn't list. Save \
+it again to move it.",
+            dir.join("baseline.json").display()
+        )
+    );
+    assert_eq!(
+        before,
+        format!(
+            "FAIL  GET /: 1 of 6 rules broken
+
+01M4GPC1BHG83SW8X460V23TM0  GET / → 200 · 28 ms · 151 SQL (3 ms) · view blog.views.post_list
+  ok   no errors
+  ok   no new issues (0 fixed, 3 still there, vs the baseline)
+  FAIL sql 151 > 10 (budget GET /)
+  ok   time 28 ms ≤ 100 ms (budget GET /)
+  ok   time 28 ms (baseline 28 ms, +0%)
+  ok   sql 151 (baseline 151, +0%)
+
+rules: no errors, no new issues; budgets {} [budgets]; baseline {}",
+            file.display(),
+            dir.join("baseline.json").display()
+        )
+    );
+    assert_eq!(
+        after["content"][0]["text"],
+        format!(
+            "PASS  GET /: 6 rules hold
+
+01M4GPC1ESW50X1ZHJJ3ZNP7V1  GET / → 200 · 6 ms · 2 SQL (0.4 ms) · view blog.views.post_list_fixed
+  ok   no errors
+  ok   no new issues (3 fixed, 0 still there, vs the baseline)
+  ok   sql 2 ≤ 10 (budget GET /)
+  ok   time 6 ms ≤ 100 ms (budget GET /)
+  ok   time 6 ms (baseline 28 ms, -78%)
+  ok   sql 2 (baseline 151, -99%)
+
+rules: no errors, no new issues; budgets {} [budgets]; baseline {}",
+            file.display(),
+            dir.join("baseline.json").display()
+        )
+    );
+    assert_eq!(after["structuredContent"]["verdict"], "PASS");
+}
+
+#[tokio::test]
+async fn check_without_budgets_or_baseline_holds_to_the_previous_trace() {
+    let server = Server::new(
+        store(
+            "check-previous",
+            &[
+                example("python-django-n-plus-one.json"),
+                fixed_root("01M4GPC1ESW50X1ZHJJ3ZNP7V2"),
+            ],
+        ),
+        false,
+    );
+
+    assert_eq!(
+        tool(&server, "check", json!({"query": "route:/"})).await,
+        (
+            "PASS  GET /: 2 rules hold
+
+01M4GPC1ESW50X1ZHJJ3ZNP7V2  GET / → 200 · 6 ms · 2 SQL (0.4 ms) · view blog.views.post_list_fixed
+  ok   no errors
+  ok   no new issues (3 fixed, 0 still there, vs the previous trace 01M4GPC1BHG83SW8X460V23TM0)
+  info vs the previous trace 01M4GPC1BHG83SW8X460V23TM0: time 28 ms → 6 ms (-78%), sql 151 → 2
+
+rules: no errors, no new issues; no budgets ([budgets] in tracepanel.toml); no baseline (baseline_save keeps one)"
+                .to_owned(),
+            false
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_bad_budgets_file_is_said_with_its_place() {
+    let dir = project(
+        "check-bad",
+        &[("tracepanel.toml", "[budgets.\"GET /\"]\nsql_limit = 10\n")],
+        &[example("python-django-n-plus-one.json")],
+    );
+    let file = dir.parent().unwrap().join("tracepanel.toml");
+
+    assert_eq!(
+        tool(&Server::new(dir, false), "check", json!({})).await,
+        (
+            format!(
+                "{} [budgets.\"GET /\"]: unknown key sql_limit; a rule takes sql_max, time_max_ms, no_new_issues, \
+                 no_errors",
+                file.display()
+            ),
+            true
+        )
+    );
+}
+
+/// An app on this machine that records each request it answers into the store in `dir`, as an SDK would, and hands
+/// each request it got to the test.
+fn app(dir: PathBuf, record: bool) -> (u16, std::sync::mpsc::Receiver<String>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut got = Vec::new();
+            let mut buffer = [0; 4096];
+            loop {
+                let read = stream.read(&mut buffer).unwrap();
+                got.extend_from_slice(&buffer[..read]);
+                let text = String::from_utf8_lossy(&got).to_string();
+                if let Some(at) = text.find("\r\n\r\n") {
+                    let length = text
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(str::to_owned)
+                        })
+                        .map_or(0, |length| length.trim().parse::<usize>().unwrap());
+                    if got.len() >= at + 4 + length {
+                        break;
+                    }
+                }
+                if read == 0 {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&got).to_string();
+            let line: Vec<&str> = request.lines().next().unwrap().split(' ').collect();
+            let (method, path) = (
+                line[0].to_owned(),
+                line[1].split('?').next().unwrap().to_owned(),
+            );
+            if record {
+                let mut doc = example("python-django-n-plus-one.json");
+                let now = tracepanel_store_local::search::now_us();
+                let shift = now - doc["start"].as_i64().unwrap();
+                doc["id"] = json!(format!("01M4GPC1BHG83SW8X460V2{:04}", port % 10000));
+                doc["start"] = json!(now);
+                doc["name"] = json!(format!("{method} {path}"));
+                doc["attrs"]["http.method"] = json!(method);
+                doc["attrs"]["http.path"] = json!(path);
+                doc["attrs"]["http.route"] = json!(path);
+                for span in doc["spans"].as_array_mut().unwrap() {
+                    span["start"] = json!(span["start"].as_i64().unwrap() + shift);
+                }
+                write(&dir, &[doc]);
+            }
+            tell.send(request).unwrap();
+            let body = "{\"posts\": 50}";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    (port, told)
+}
+
+/// The request's time, which changes from run to run: `<time>`.
+fn named_time(text: &str) -> String {
+    let time = regex::Regex::new(r"→ 200 · [\d.]+ (µs|ms|s) ·").unwrap();
+    time.replace(text, "→ 200 · <time> ·").into_owned()
+}
+
+#[tokio::test]
+async fn request_returns_the_response_and_its_trace() {
+    let dir = store("request", &[]);
+    let (port, told) = app(dir.clone(), true);
+    let server = Server::new(dir, false).with_app_url(Some(format!("http://127.0.0.1:{port}")));
+
+    let (text, failed) = tool(
+        &server,
+        "request",
+        json!({"path": "/?page=2", "profile": "cpu", "headers": {"Accept-Language": "de"}}),
+    )
+    .await;
+    let got = told.recv().unwrap();
+
+    assert!(!failed, "{text}");
+    let id = format!("01M4GPC1BHG83SW8X460V2{:04}", port % 10000);
+    assert_eq!(
+        named_time(&text),
+        format!(
+            "GET http://127.0.0.1:{port}/?page=2 → 200 · <time> · 13 B · application/json
+body: {{\"posts\": 50}}
+
+trace {id}  GET / → 200 · 28 ms · 151 SQL (3 ms) · view blog.views.post_list
+issues (3):
+  n+1  N+1: 50 similar queries · SELECT auth_user — blog/post_list.html (rendered from blog/views.py:28 in post_list)
+  n+1  N+1: 50 similar queries · SELECT blog_category — blog/post_list.html (rendered from blog/views.py:28 in post_list)
+  n+1  N+1: 50 similar queries · SELECT blog_tag — blog/post_list.html (rendered from blog/views.py:28 in post_list)
+
+get_trace id:{id} for what it did; check trace:{id} for a verdict"
+        )
+    );
+    assert!(got.starts_with("GET /?page=2 HTTP/1.1\r\n"), "{got}");
+    assert!(
+        got.to_ascii_lowercase()
+            .contains("\r\nx-tracepanel-profile: 1\r\n"),
+        "{got}"
+    );
+    assert!(
+        got.to_ascii_lowercase()
+            .contains("\r\naccept-language: de\r\n"),
+        "{got}"
+    );
+}
+
+#[tokio::test]
+async fn request_write_sends_a_body_and_finds_the_app_by_its_recorded_host() {
+    let dir = store("request-write", &[]);
+    let (port, told) = app(dir.clone(), true);
+    let mut earlier = example("python-django-fixed.json");
+    earlier["attrs"]["http.request.header.host"] = json!(format!("127.0.0.1:{port}"));
+    write(&dir, &[earlier]);
+    let server = Server::new(dir, false);
+
+    let (text, failed) = tool(
+        &server,
+        "request_write",
+        json!({"method": "POST", "path": "/cart", "body": {"qty": 2}}),
+    )
+    .await;
+    let got = told.recv().unwrap();
+
+    assert!(!failed, "{text}");
+    assert!(
+        named_time(&text).starts_with(&format!(
+            "POST http://127.0.0.1:{port}/cart → 200 · <time> · 13 B · application/json\nbody: {{\"posts\": 50}}\n\n\
+             trace 01M4GPC1BHG83SW8X460V2{:04}  POST /cart → 200",
+            port % 10000
+        )),
+        "{text}"
+    );
+    assert!(
+        got.to_ascii_lowercase()
+            .contains("\r\ncontent-type: application/json\r\n"),
+        "{got}"
+    );
+    assert!(got.ends_with("\r\n\r\n{\"qty\":2}"), "{got}");
+}
+
+#[tokio::test]
+async fn request_says_what_it_cant_do() {
+    let dir = store("request-refusals", &examples());
+    let server = Server::new(dir.clone(), false);
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (port, _told) = app(dir.clone(), false);
+
+    assert_eq!(
+        tool(&server, "request", json!({"method": "POST", "path": "/cart"})).await,
+        (
+            "request sends GET and HEAD; POST changes the app's data: request_write sends it (your client asks you \
+             first)"
+                .to_owned(),
+            true
+        )
+    );
+    assert_eq!(
+        tool(&server, "request", json!({"path": "https://example.com/"})).await,
+        (
+            "path is the app's path, e.g. /api/orders?page=2; not \"https://example.com/\""
+                .to_owned(),
+            true
+        )
+    );
+    assert_eq!(
+        tool(&server, "request", json!({"path": "/"})).await,
+        (
+            "Where does the app listen? No recent request recorded a Host on this machine. Start the MCP server \
+             with the app's address, e.g. `tracepanel-agent mcp --app-url http://127.0.0.1:8000` (in the client's \
+             MCP config), or open the app once in a browser or with curl."
+                .to_owned(),
+            true
+        )
+    );
+
+    let down = server
+        .clone()
+        .with_app_url(Some(format!("http://127.0.0.1:{closed}")));
+    let (text, failed) = tool(&down, "request", json!({"path": "/", "timeout_s": 2})).await;
+    assert!(failed);
+    assert!(
+        text.starts_with(&format!("GET http://127.0.0.1:{closed}/: "))
+            && text.ends_with(". Is the app running there? A different address goes in --app-url."),
+        "{text}"
+    );
+
+    let untraced = server.with_app_url(Some(format!("http://127.0.0.1:{port}")));
+    let (text, failed) = tool(&untraced, "request", json!({"path": "/", "timeout_s": 1})).await;
+    assert_eq!(
+        (named_time(&text), failed),
+        (
+            format!(
+                "GET http://127.0.0.1:{port}/ → 200 · <time> · 13 B · application/json
+body: {{\"posts\": 50}}
+
+No trace of it came in 1 s: is the app running with Tracepanel, and is this path traced? find_traces shows what \
+was recorded."
+            ),
+            true
+        )
+    );
 }

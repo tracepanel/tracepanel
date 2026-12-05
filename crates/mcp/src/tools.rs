@@ -1,6 +1,10 @@
-//! The tools: what an AI coding agent asks of the store, each answered as compact text (`compact`). Read only.
+//! The tools: what an AI coding agent asks of the store, each answered as compact text (`compact`), some with the
+//! same as JSON (`structuredContent`). They read the store; `request` and `request_write` call the app on this
+//! machine, `baseline_save` writes the baseline next to the store.
 
 use crate::Server;
+use crate::budgets::Limits;
+use crate::check;
 use crate::compact::{self, Focus, ago, fit, trace_line};
 use crate::profile::{self, Kind};
 use serde_json::{Value, json};
@@ -147,21 +151,198 @@ pub(crate) fn list() -> Value {
             }),
             vec![],
         ),
+        (
+            "request",
+            "Request the app",
+            "Makes a GET (or HEAD) request to the app on this machine and returns its status, time and body, then \
+             the trace it left: id, time, SQL, issues. Reproduce, fix, request again, then check. The app's address \
+             is the server's --app-url, else the Host of the newest request the app recorded (localhost only). \
+             profile: cpu (or memory) profiles the request; get_profile reads it.",
+            request_properties(&["GET", "HEAD"]),
+            vec!["path"],
+        ),
+        (
+            "request_write",
+            "Send a request that changes data",
+            "Sends a POST, PUT, PATCH, DELETE or OPTIONS request to the app on this machine, as request does: it can \
+             change the app's data, so the client asks its user first. Returns the status, time, body and the trace \
+             it left.",
+            request_properties(&["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]),
+            vec!["method", "path"],
+        ),
+        (
+            "check",
+            "Check traces",
+            "A verdict: PASS or FAIL, then a line per rule with its numbers (`sql 74 > 10 (budget GET /api/*)`, \
+             `new issue: N+1 … at shop/api.py:40`, `time 182 ms (baseline 31 ms, +487%)`). The rules: `rules` when \
+             given; else the project's budgets ([budgets] in tracepanel.toml: sql_max, time_max_ms, no_new_issues, \
+             no_errors by endpoint or task pattern) and the baseline (baseline_save); always no errors and no new \
+             issues unless set false. New is against the baseline, else the endpoint's previous trace. With query: \
+             the newest trace of each endpoint or task it finds.",
+            json!({
+                "query": query("Which endpoints: the newest trace of each, e.g. `route:/api/orders`; empty for all."),
+                "trace": {"type": "string", "description": "One trace's id, in place of query."},
+                "rules": {
+                    "type": "object",
+                    "description": "In place of the project's budgets and baseline.",
+                    "properties": {
+                        "sql_max": {"type": "integer", "minimum": 0},
+                        "time_max_ms": {"type": "number", "exclusiveMinimum": 0},
+                        "no_new_issues": {"type": "boolean", "default": true},
+                        "no_errors": {"type": "boolean", "default": true},
+                    },
+                    "additionalProperties": false,
+                },
+            }),
+            vec![],
+        ),
+        (
+            "baseline_save",
+            "Save a baseline",
+            "Keeps each endpoint's p50 time, SQL per call and issues, from the traces the query finds, in the \
+             store's directory (.tracepanel/baseline.json, not in git); check then compares with it. Save it before \
+             a change, check after.",
+            json!({"query": query("Which traces; empty for all.")}),
+            vec![],
+        ),
     ];
     Value::Array(
         tools
             .into_iter()
             .map(|(name, title, description, properties, required)| {
-                json!({
+                let mut tool = json!({
                     "name": name,
                     "title": title,
                     "description": description.split_whitespace().collect::<Vec<_>>().join(" "),
                     "inputSchema": {"type": "object", "properties": properties, "required": required, "additionalProperties": false},
-                    "annotations": {"readOnlyHint": true, "openWorldHint": false},
-                })
+                    "annotations": annotations(name),
+                });
+                if let Some(schema) = output_schema(name) {
+                    tool["outputSchema"] = schema;
+                }
+                tool
             })
             .collect(),
     )
+}
+
+/// What a tool does to the world, for the client to decide whether to ask its user.
+fn annotations(name: &str) -> Value {
+    match name {
+        // A GET to the app on this machine: reads, as the other tools do.
+        "request" => json!({"readOnlyHint": true, "openWorldHint": false}),
+        "request_write" => json!({
+            "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false,
+        }),
+        "baseline_save" => json!({
+            "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false,
+        }),
+        _ => json!({"readOnlyHint": true, "openWorldHint": false}),
+    }
+}
+
+fn request_properties(methods: &[&str]) -> Value {
+    let mut method = json!({"type": "string", "enum": methods});
+    if methods.contains(&"GET") {
+        method["default"] = json!("GET");
+    }
+    json!({
+        "method": method,
+        "path": {"type": "string", "description": "The path and query, e.g. /api/orders?page=2."},
+        "body": {"description": "The body: a string as it is, anything else as JSON (with Content-Type: application/json)."},
+        "headers": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Headers to send, e.g. {\"Authorization\": \"Bearer …\"}."},
+        "profile": {"type": "string", "enum": ["cpu", "memory"], "description": "Profile the request (the X-Tracepanel-Profile header)."},
+        "timeout_s": {"type": "integer", "minimum": 1, "maximum": 120, "default": 30, "description": "For the response, then for its trace."},
+    })
+}
+
+/// The JSON a tool's `structuredContent` holds, for clients that read it.
+fn output_schema(name: &str) -> Option<Value> {
+    let strings = json!({"type": "array", "items": {"type": "string"}});
+    let issue = json!({
+        "type": "object",
+        "properties": {
+            "fingerprint": {"type": "string"}, "kind": {"type": "string"},
+            "title": {"type": "string"}, "culprit": {"type": "string"},
+        },
+        "required": ["fingerprint", "kind", "title", "culprit"],
+    });
+    let side = json!({
+        "type": "object",
+        "properties": {
+            "id": {"type": "string"}, "duration_us": {"type": "integer"}, "sql": {"type": "integer"},
+            "status": {"type": "string"}, "issues": {"type": "integer"},
+        },
+        "required": ["id", "duration_us", "sql", "status", "issues"],
+    });
+    Some(match name {
+        "find_traces" => json!({
+            "type": "object",
+            "properties": {"traces": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"}, "kind": {"type": "string"}, "name": {"type": "string"},
+                    "method": {"type": ["string", "null"]}, "path": {"type": ["string", "null"]},
+                    "route": {"type": ["string", "null"]}, "status": {"type": "string"},
+                    "http_status": {"type": ["integer", "null"]}, "duration_us": {"type": "integer"},
+                    "sql": {"type": "integer"}, "issue_kinds": strings, "start_us": {"type": "integer"},
+                },
+                "required": ["id", "kind", "name", "status", "duration_us", "sql", "issue_kinds", "start_us"],
+            }}},
+            "required": ["traces"],
+        }),
+        "compare_traces" => json!({
+            "type": "object",
+            "properties": {
+                "before": side, "after": side,
+                "issues": {
+                    "type": "object",
+                    "properties": {
+                        "fixed": {"type": "array", "items": issue},
+                        "new": {"type": "array", "items": issue},
+                        "still": {"type": "array", "items": issue},
+                    },
+                    "required": ["fixed", "new", "still"],
+                },
+                "statements": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {"statement": {"type": "string"}, "before": {"type": "integer"}, "after": {"type": "integer"}},
+                    "required": ["statement", "before", "after"],
+                }},
+            },
+            "required": ["before", "after", "issues", "statements"],
+        }),
+        "check" => json!({
+            "type": "object",
+            "properties": {
+                "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
+                "endpoints": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {
+                        "endpoint": {"type": "string"},
+                        "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
+                        "traces": strings,
+                        "results": {"type": "array", "items": {
+                            "type": "object",
+                            "properties": {
+                                "rule": {"type": "string", "enum": [
+                                    "no_errors", "no_new_issues", "sql_max", "time_max_ms",
+                                    "baseline_time", "baseline_sql", "previous",
+                                ]},
+                                "status": {"type": "string", "enum": ["ok", "fail", "info"]},
+                                "text": {"type": "string"},
+                                "trace": {"type": ["string", "null"]},
+                            },
+                            "required": ["rule", "status", "text", "trace"],
+                        }},
+                    },
+                    "required": ["endpoint", "verdict", "traces", "results"],
+                }},
+            },
+            "required": ["verdict", "endpoints"],
+        }),
+        _ => return None,
+    })
 }
 
 /// A call that can't be answered: said to the model as the tool's result (`isError`), so it can correct itself.
@@ -182,7 +363,7 @@ impl From<tracepanel_store_local::Error> for Refusal {
     }
 }
 
-fn string(args: &Value, key: &str) -> String {
+pub(crate) fn string(args: &Value, key: &str) -> String {
     args.get(key)
         .and_then(Value::as_str)
         .unwrap_or("")
@@ -190,7 +371,7 @@ fn string(args: &Value, key: &str) -> String {
         .to_owned()
 }
 
-fn number(args: &Value, key: &str, default: i64, most: i64) -> i64 {
+pub(crate) fn number(args: &Value, key: &str, default: i64, most: i64) -> i64 {
     args.get(key)
         .and_then(Value::as_i64)
         .map_or(default, |value| value.clamp(1, most))
@@ -204,22 +385,71 @@ fn required(args: &Value, key: &str) -> Result<String, Refusal> {
     Ok(value)
 }
 
+/// A tool's answer: the text, and for some tools the same as JSON.
+pub(crate) struct Answer {
+    pub(crate) text: String,
+    pub(crate) structured: Option<Value>,
+}
+
+impl From<String> for Answer {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            structured: None,
+        }
+    }
+}
+
 /// A known tool's answer; `None` for a tool that isn't one.
-pub(crate) fn call(server: &Server, name: &str, args: &Value) -> Option<Result<String, Refusal>> {
+pub(crate) fn call(server: &Server, name: &str, args: &Value) -> Option<Result<Answer, Refusal>> {
     let answer = match name {
         "find_traces" => find_traces(server, args),
-        "get_trace" => get_trace(server, args),
-        "get_profile" => get_profile(server, args),
-        "wait_for_trace" => wait_for_trace(server, args),
+        "get_trace" => get_trace(server, args).map(Answer::from),
+        "get_profile" => get_profile(server, args).map(Answer::from),
+        "wait_for_trace" => wait_for_trace(server, args).map(Answer::from),
         "compare_traces" => compare_traces(server, args),
-        "list_issues" => list_issues(server, args),
-        "get_issue" => get_issue(server, args),
-        "list_endpoints" => list_endpoints(server, args),
-        "list_calls" => list_calls(server, args),
-        "search_logs" => search_logs(server, args),
+        "list_issues" => list_issues(server, args).map(Answer::from),
+        "get_issue" => get_issue(server, args).map(Answer::from),
+        "list_endpoints" => list_endpoints(server, args).map(Answer::from),
+        "list_calls" => list_calls(server, args).map(Answer::from),
+        "search_logs" => search_logs(server, args).map(Answer::from),
+        "request" => crate::request::request(server, args, false).map(Answer::from),
+        "request_write" => crate::request::request(server, args, true).map(Answer::from),
+        "check" => check_tool(server, args),
+        "baseline_save" => check::save_baseline(&server.dir, &string(args, "query"))
+            .map(Answer::from)
+            .map_err(Refusal),
         _ => return None,
     };
-    Some(answer.map(fit))
+    Some(answer.map(|answer| Answer {
+        text: fit(answer.text),
+        structured: answer.structured,
+    }))
+}
+
+fn check_tool(server: &Server, args: &Value) -> Result<Answer, Refusal> {
+    let rules = match args.get("rules") {
+        None | Some(Value::Null) => None,
+        Some(rules) => Some(Limits::from_json(rules).map_err(Refusal)?),
+    };
+    let request = check::Request {
+        query: string(args, "query"),
+        trace: string(args, "trace"),
+        rules,
+        ..check::Request::default()
+    };
+    let mut report = check::check(&server.dir, &request).map_err(Refusal)?;
+    if let Some(console) = server.console_url()
+        && let Some(id) = report.structured["endpoints"][0]["traces"][0].as_str()
+    {
+        report
+            .text
+            .push_str(&format!("\nconsole: {console}#/t/{id}"));
+    }
+    Ok(Answer {
+        text: report.text,
+        structured: Some(report.structured),
+    })
 }
 
 fn store_ready(server: &Server) -> Result<(), Refusal> {
@@ -239,25 +469,42 @@ fn lines(header: String, rows: Vec<String>, empty: &str) -> String {
     format!("{header}\n{}", rows.join("\n"))
 }
 
-fn find_traces(server: &Server, args: &Value) -> Result<String, Refusal> {
+fn find_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
     store_ready(server)?;
     let query = string(args, "query");
     let page = server
         .reader
         .search_traces(&query, number(args, "limit", 10, 50), None)?;
     let now = search::now_us();
-    Ok(lines(
+    let text = lines(
         format!("traces ({}, newest first):", page.items.len()),
         page.items
             .iter()
             .map(|row| trace_line(row, now, &|id| document(server, id).ok()))
             .collect(),
         "No traces match.",
-    ))
+    );
+    let traces: Vec<Value> = page
+        .items
+        .iter()
+        .map(|row| {
+            json!({
+                "id": row["id"], "kind": row["kind"], "name": row["name"], "method": row["method"],
+                "path": row["path"], "route": row["route"], "status": row["status"],
+                "http_status": row["http_status"], "duration_us": compact::int(row, "duration"),
+                "sql": compact::int(row, "queries"), "issue_kinds": row["issue_kinds"],
+                "start_us": compact::int(row, "start"),
+            })
+        })
+        .collect();
+    Ok(Answer {
+        text,
+        structured: Some(json!({"traces": traces})),
+    })
 }
 
 /// The trace as stored, or why not.
-fn document(server: &Server, id: &str) -> Result<Value, Refusal> {
+pub(crate) fn document(server: &Server, id: &str) -> Result<Value, Refusal> {
     store_ready(server)?;
     let raw = server
         .reader
@@ -440,11 +687,11 @@ fn wait_for_trace(server: &Server, args: &Value) -> Result<String, Refusal> {
     }
 }
 
-fn compare_traces(server: &Server, args: &Value) -> Result<String, Refusal> {
+fn compare_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
     let (old, new) = (required(args, "before")?, required(args, "after")?);
     let before = document(server, &old)?;
     let after = document(server, &new)?;
-    let mut answer = compact::compare(&before, &after);
+    let (mut answer, structured) = compact::compare(&before, &after);
     // Their profiles are their own: those of the traces down their calls are get_profile's.
     let mut chains = Vec::new();
     for id in [&old, &new] {
@@ -462,7 +709,10 @@ fn compare_traces(server: &Server, args: &Value) -> Result<String, Refusal> {
             chains.join(", ")
         ));
     }
-    Ok(answer)
+    Ok(Answer {
+        text: answer,
+        structured: Some(structured),
+    })
 }
 
 fn list_issues(server: &Server, args: &Value) -> Result<String, Refusal> {

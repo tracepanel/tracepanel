@@ -1,16 +1,22 @@
 //! The MCP server: what the project's traces say, for an AI coding agent (Claude Code, Cursor, Codex…), over stdio
-//! (`tracepanel-agent mcp`). It reads the store directly and only reads.
+//! (`tracepanel-agent mcp`). It reads the store directly; `request` calls the app on this machine, and `baseline_save`
+//! writes a baseline next to the store for `check`.
 //!
 //! The protocol is rmcp's, the official SDK: both its eras (stateless requests naming their version in `_meta`, and
 //! the earlier `initialize` handshake), discovery, caching hints. What is tracepanel's: the tools (`tools`) and how
 //! their answers read (`compact`).
 
+pub mod budgets;
+pub mod check;
 mod compact;
 mod profile;
+mod request;
 mod shares;
 mod split;
 mod tools;
 mod waits;
+
+pub use request::app_url;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -31,7 +37,11 @@ const INSTRUCTIONS: &str = "Tracepanel records what the app does on each request
     get_trace for what it did, fix, make the request again, compare_traces. To find what is slow or uses memory in \
     code: make the request with an `X-Tracepanel-Profile: 1` header (`memory` for its memory too), wait_for_trace, \
     get_profile (the trace's profile, then those of the services its calls reached), fix, profile it again, \
-    compare_traces. Answers leave out SQL parameters and variables' values \
+    compare_traces. request makes a GET to the app on this machine and returns the trace it left (profile: cpu or \
+    memory profiles it); request_write sends POST, PUT, PATCH or DELETE, after the user agrees. check gives a \
+    verdict, PASS or FAIL with a line per rule: the project's budgets ([budgets] in tracepanel.toml), the baseline \
+    baseline_save keeps (save it before a change), else no errors and no new issues since the endpoint's previous \
+    trace; check after each fix. Answers leave out SQL parameters and variables' values \
     unless the server was started with --values.";
 
 pub struct Server {
@@ -42,6 +52,8 @@ pub struct Server {
     values: bool,
     /// How often `wait_for_trace` looks.
     poll: Duration,
+    /// Where the app listens (`--app-url`), for `request`; else the store's newest request says.
+    app_url: Option<String>,
 }
 
 impl Server {
@@ -54,7 +66,14 @@ impl Server {
             dir,
             values,
             poll: Duration::from_millis(200),
+            app_url: None,
         }
+    }
+
+    /// The app's address, for `request`: checked by `app_url` first.
+    pub fn with_app_url(mut self, url: Option<String>) -> Self {
+        self.app_url = url;
+        self
     }
 
     /// The console of the agent serving this store, if one does: answers end with a link a person can open.
@@ -78,7 +97,7 @@ impl Server {
 
 impl Clone for Server {
     fn clone(&self) -> Self {
-        Self::new(self.dir.clone(), self.values)
+        Self::new(self.dir.clone(), self.values).with_app_url(self.app_url.clone())
     }
 }
 
@@ -119,7 +138,11 @@ impl ServerHandler for Handler {
                 .await
                 .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         match answer {
-            Ok(Ok(text)) => Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into()),
+            Ok(Ok(answer)) => {
+                let mut result = CallToolResult::success(vec![ContentBlock::text(answer.text)]);
+                result.structured_content = answer.structured;
+                Ok(result.into())
+            }
             Ok(Err(tools::Refusal(text))) => {
                 Ok(CallToolResult::error(vec![ContentBlock::text(text)]).into())
             }

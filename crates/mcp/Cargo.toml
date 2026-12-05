@@ -13,6 +13,9 @@ tracepanel-analysis.workspace = true
 tracepanel-store-local.workspace = true
 rmcp = { version = "3.5.1", default-features = false, features = ["server", "transport-io"] }
 serde_json.workspace = true
+toml_edit.workspace = true
+# request: the app on this machine, over plain HTTP.
+ureq = { version = "3.4.2", default-features = false }
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
