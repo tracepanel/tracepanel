@@ -33,9 +33,10 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 const USAGE: &str = "usage: tracepanel-agent [--dir DIR] [--listen unix|tcp:HOST:PORT] [--serve HOST:PORT] \
                      [--otlp HOST:PORT|off] [--idle-exit SECONDS] [--record DIR] [--llm-prices FILE]
-       tracepanel-agent mcp [--dir DIR] [--values]
+       tracepanel-agent mcp [--dir DIR] [--values] [--app-url URL]
        tracepanel-agent mcp install [--client NAMES] [--command CMD] [--force] [--no-instructions] [--dir DIR] [--values]
        tracepanel-agent mcp uninstall [--client NAMES] [--no-instructions]
+       tracepanel-agent check [--dir DIR] [--query QUERY | --trace ID] [--budgets] [--format text|github]
        tracepanel-agent licenses
   --dir        the project's store directory (default .tracepanel)
   --listen     where SDKs connect: a unix socket (default; not on Windows) or TCP, e.g. tcp:127.0.0.1:0
@@ -50,6 +51,8 @@ const USAGE: &str = "usage: tracepanel-agent [--dir DIR] [--listen unix|tcp:HOST
 
   mcp          an MCP server on stdin and stdout, for AI coding agents: reads the store, compact
   --values     with mcp: show SQL parameters and local variables (secrets masked); off by default
+  --app-url    with mcp: where the app listens, for the request tool, e.g. http://127.0.0.1:8000 (default:
+               the Host of the newest request the app recorded); this machine only
 
   mcp install  set the MCP server up in this project for coding agents: .mcp.json (Claude Code),
                .cursor/mcp.json, .vscode/mcp.json, .codex/config.toml; keeps their other servers and
@@ -61,6 +64,14 @@ const USAGE: &str = "usage: tracepanel-agent [--dir DIR] [--listen unix|tcp:HOST
   --force      replace a tracepanel server that runs something else
   --no-instructions  leave AGENTS.md and CLAUDE.md alone
   mcp uninstall      remove what mcp install added (default: from every client's config)
+
+  check        PASS or FAIL for the traces, a line per rule: the budgets ([budgets] in tracepanel.toml),
+               the baseline the MCP tool baseline_save keeps, no errors, no new issues. Exits 1 on FAIL
+               (2 when it can't check), for CI
+  --query      with check: the traces to check, every one that matches (default: all)
+  --trace      with check: one trace, by its id
+  --budgets    with check: the budgets, which must be there, not the baseline
+  --format     with check: text (default) or github, which adds an annotation per broken rule
 
   licenses     print the agent's license and the notices of the code it is built from";
 
@@ -127,6 +138,13 @@ enum Command {
     Mcp {
         dir: PathBuf,
         values: bool,
+        app_url: Option<String>,
+    },
+    /// `check`: a verdict on the store's traces.
+    Check {
+        dir: PathBuf,
+        request: tracepanel_mcp::check::Request,
+        github: bool,
     },
     Help,
     Version,
@@ -144,6 +162,11 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     {
         return parse_install(&args[..at], &args[at + 1..]).map(Command::McpInstall);
     }
+    if args.first().is_some_and(|arg| arg == "check")
+        || (args.len() > 2 && args[0] == "--dir" && args[2] == "check")
+    {
+        return parse_check(&args);
+    }
     let mut options = Options {
         dir: PathBuf::from(".tracepanel"),
         listen: None,
@@ -154,6 +177,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
         llm_prices: None,
     };
     let (mut mcp, mut values) = (false, false);
+    let mut app_url = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = |what: &str| args.next().ok_or_else(|| format!("{arg} needs {what}"));
@@ -161,6 +185,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
             "--help" | "-h" => return Ok(Command::Help),
             "mcp" => mcp = true,
             "--values" => values = true,
+            "--app-url" => {
+                app_url = Some(tracepanel_mcp::app_url(&value("an address")?)?);
+            }
             "--version" | "-V" => return Ok(Command::Version),
             "licenses" => return Ok(Command::Licenses),
             "--dir" => options.dir = PathBuf::from(value("a directory")?),
@@ -198,17 +225,94 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
             || options.record.is_some()
             || options.llm_prices.is_some();
         if agent {
-            return Err("mcp takes only --dir and --values".into());
+            return Err("mcp takes only --dir, --values and --app-url".into());
         }
         return Ok(Command::Mcp {
             dir: options.dir,
             values,
+            app_url,
         });
     }
     if values {
         return Err("--values goes with mcp".into());
     }
+    if app_url.is_some() {
+        return Err("--app-url goes with mcp".into());
+    }
     Ok(Command::Run(options))
+}
+
+/// `check` and its options (`--dir` may come before it).
+fn parse_check(args: &[String]) -> Result<Command, String> {
+    let mut dir = PathBuf::from(".tracepanel");
+    let mut request = tracepanel_mcp::check::Request {
+        every: true,
+        ..Default::default()
+    };
+    let mut github = false;
+    let mut args = args.iter().filter(|arg| *arg != "check");
+    while let Some(arg) = args.next() {
+        let mut value = |what: &str| args.next().ok_or_else(|| format!("{arg} needs {what}"));
+        match arg.as_str() {
+            "--dir" => dir = PathBuf::from(value("a directory")?),
+            "--query" => request.query = value("a search")?.clone(),
+            "--trace" => request.trace = value("a trace id")?.clone(),
+            "--budgets" => request.budgets_only = true,
+            "--format" => match value("text or github")?.as_str() {
+                "text" => github = false,
+                "github" => github = true,
+                other => return Err(format!("--format is text or github, not {other}")),
+            },
+            _ => return Err(format!("check doesn't take {arg}")),
+        }
+    }
+    if !request.query.is_empty() && !request.trace.is_empty() {
+        return Err("check takes --query or --trace, not both".into());
+    }
+    Ok(Command::Check {
+        dir,
+        request,
+        github,
+    })
+}
+
+/// A GitHub Actions workflow command's value, escaped.
+fn github_escape(text: &str, property: bool) -> String {
+    let text = text
+        .replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A");
+    if property {
+        text.replace(':', "%3A").replace(',', "%2C")
+    } else {
+        text
+    }
+}
+
+/// The verdict, printed; with `github`, an annotation per broken rule (at its place in the code when the trace says).
+fn print_check(
+    report: &tracepanel_mcp::check::Report,
+    github: bool,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    writeln!(out, "{}", report.text)?;
+    if github {
+        for failure in &report.failures {
+            let place = failure
+                .place
+                .as_ref()
+                .map_or(String::new(), |(file, line)| {
+                    format!("file={},line={line},", github_escape(file, true))
+                });
+            writeln!(
+                out,
+                "::error {place}title={}::{}",
+                github_escape(&format!("Tracepanel check: {}", failure.endpoint), true),
+                github_escape(&failure.text, false)
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// `mcp install` and `mcp uninstall`: `before` holds the arguments ahead of `mcp` (`--dir`), `args` starts at the subcommand.
@@ -280,9 +384,31 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        Ok(Command::Mcp { dir, values }) => {
+        Ok(Command::Check {
+            dir,
+            request,
+            github,
+        }) => match tracepanel_mcp::check::check(&dir, &request) {
+            Ok(report) => {
+                let _ = print_check(&report, github, &mut std::io::stdout());
+                if report.pass {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(error) => {
+                eprintln!("tracepanel-agent check: {error}");
+                ExitCode::from(2)
+            }
+        },
+        Ok(Command::Mcp {
+            dir,
+            values,
+            app_url,
+        }) => {
             // stdout is the protocol's: nothing else is printed there.
-            let server = tracepanel_mcp::Server::new(dir, values);
+            let server = tracepanel_mcp::Server::new(dir, values).with_app_url(app_url);
             match server.serve(tokio::io::stdin(), tokio::io::stdout()).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
@@ -916,6 +1042,7 @@ mod tests {
             Ok(Command::Mcp {
                 dir: PathBuf::from(".tp"),
                 values: true,
+                app_url: None,
             })
         );
         assert_eq!(
@@ -923,7 +1050,101 @@ mod tests {
             Ok(Command::Mcp {
                 dir: PathBuf::from(".tracepanel"),
                 values: false,
+                app_url: None,
             })
+        );
+        assert_eq!(
+            parse(args("mcp --app-url http://localhost:8000/")),
+            Ok(Command::Mcp {
+                dir: PathBuf::from(".tracepanel"),
+                values: false,
+                app_url: Some("http://localhost:8000".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn check_for_ci() {
+        let check = |line: &str| match parse(args(line)) {
+            Ok(Command::Check {
+                dir,
+                request,
+                github,
+            }) => Ok((
+                dir,
+                request.query,
+                request.trace,
+                request.budgets_only,
+                request.every,
+                github,
+            )),
+            Ok(other) => panic!("{other:?}"),
+            Err(error) => Err(error),
+        };
+        assert_eq!(
+            check("check"),
+            Ok((
+                PathBuf::from(".tracepanel"),
+                String::new(),
+                String::new(),
+                false,
+                true,
+                false
+            ))
+        );
+        assert_eq!(
+            check("--dir .tp check --budgets --format github --query route:/api/*"),
+            Ok((
+                PathBuf::from(".tp"),
+                "route:/api/*".into(),
+                String::new(),
+                true,
+                true,
+                true
+            ))
+        );
+        assert_eq!(
+            check("check --format json"),
+            Err("--format is text or github, not json".into())
+        );
+        assert_eq!(
+            check("check --query a --trace b"),
+            Err("check takes --query or --trace, not both".into())
+        );
+        assert_eq!(
+            check("check --values"),
+            Err("check doesn't take --values".into())
+        );
+    }
+
+    #[test]
+    fn github_annotations() {
+        let report = tracepanel_mcp::check::Report {
+            pass: false,
+            text: "FAIL  GET /: 1 of 2 rules broken".into(),
+            structured: serde_json::Value::Null,
+            failures: vec![
+                tracepanel_mcp::check::Failure {
+                    endpoint: "GET /".into(),
+                    text: "new issue: N+1: 50 similar queries · SELECT auth_user at blog/views.py:28 in post_list".into(),
+                    place: Some(("blog/views.py".into(), 28)),
+                },
+                tracepanel_mcp::check::Failure {
+                    endpoint: "GET /".into(),
+                    text: "sql 151 > 10 (budget GET /), 100%".into(),
+                    place: None,
+                },
+            ],
+        };
+        let mut out = Vec::new();
+        print_check(&report, true, &mut out).unwrap();
+
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "FAIL  GET /: 1 of 2 rules broken
+::error file=blog/views.py,line=28,title=Tracepanel check%3A GET /::new issue: N+1: 50 similar queries · SELECT auth_user at blog/views.py:28 in post_list
+::error title=Tracepanel check%3A GET /::sql 151 > 10 (budget GET /), 100%25
+"
         );
     }
 
@@ -1085,11 +1306,17 @@ mod tests {
         );
         assert_eq!(
             parse(args("mcp --serve 127.0.0.1:0")),
-            Err("mcp takes only --dir and --values".into())
+            Err("mcp takes only --dir, --values and --app-url".into())
         );
         assert_eq!(
             parse(args("--values")),
             Err("--values goes with mcp".into())
+        );
+        assert_eq!(
+            parse(args("mcp --app-url http://example.com")),
+            Err(
+                "--app-url is the app on this machine (localhost, 127.0.0.1 or [::1]), not example.com".into()
+            )
         );
     }
 
