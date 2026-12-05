@@ -1081,8 +1081,8 @@ pub(crate) fn trace(
     parts.join("\n\n")
 }
 
-/// What changed between two runs of the same thing: time, SQL, statements and issues.
-pub(crate) fn compare(before: &Value, after: &Value) -> String {
+/// What changed between two runs of the same thing: time, SQL, statements and issues; as text, and as JSON.
+pub(crate) fn compare(before: &Value, after: &Value) -> (String, Value) {
     // The queries and their time as the header says it (on the clock, the strip's Database).
     let sql = |doc: &Value| -> (i64, String) {
         let queries: Vec<&Value> = sql_spans(doc).collect();
@@ -1127,7 +1127,7 @@ pub(crate) fn compare(before: &Value, after: &Value) -> String {
         ));
     }
 
-    let issues = |doc: &Value| -> Vec<(String, String)> {
+    let issues = |doc: &Value| -> Vec<(String, String, Value)> {
         doc.get("issues")
             .and_then(Value::as_array)
             .into_iter()
@@ -1137,22 +1137,26 @@ pub(crate) fn compare(before: &Value, after: &Value) -> String {
                 if !text(issue, "culprit").is_empty() {
                     line.push_str(&format!(" — {}", text(issue, "culprit")));
                 }
-                (text(issue, "fingerprint").to_owned(), line)
+                let said = serde_json::json!({
+                    "fingerprint": text(issue, "fingerprint"), "kind": text(issue, "kind"),
+                    "title": text(issue, "title"), "culprit": text(issue, "culprit"),
+                });
+                (text(issue, "fingerprint").to_owned(), line, said)
             })
             .collect()
     };
     let (old, new) = (issues(before), issues(after));
-    let has =
-        |list: &[(String, String)], fingerprint: &str| list.iter().any(|(f, _)| f == fingerprint);
-    let gone: Vec<&String> = old
+    let has = |list: &[(String, String, Value)], fingerprint: &str| {
+        list.iter().any(|(f, _, _)| f == fingerprint)
+    };
+    let gone: Vec<&(String, String, Value)> =
+        old.iter().filter(|(f, _, _)| !has(&new, f)).collect();
+    let added: Vec<&(String, String, Value)> =
+        new.iter().filter(|(f, _, _)| !has(&old, f)).collect();
+    let still: Vec<&Value> = new
         .iter()
-        .filter(|(f, _)| !has(&new, f))
-        .map(|(_, line)| line)
-        .collect();
-    let added: Vec<&String> = new
-        .iter()
-        .filter(|(f, _)| !has(&old, f))
-        .map(|(_, line)| line)
+        .filter(|(f, _, _)| has(&old, f))
+        .map(|(_, _, said)| said)
         .collect();
     let kept = new.len() - added.len();
     out.push(format!(
@@ -1162,8 +1166,8 @@ pub(crate) fn compare(before: &Value, after: &Value) -> String {
         gone.len(),
         added.len()
     ));
-    out.extend(gone.iter().map(|line| format!("  fixed  {line}")));
-    out.extend(added.iter().map(|line| format!("  new    {line}")));
+    out.extend(gone.iter().map(|(_, line, _)| format!("  fixed  {line}")));
+    out.extend(added.iter().map(|(_, line, _)| format!("  new    {line}")));
 
     let counts = |doc: &Value| -> Vec<(String, i64)> {
         let mut counts: Vec<(String, i64)> = Vec::new();
@@ -1176,29 +1180,54 @@ pub(crate) fn compare(before: &Value, after: &Value) -> String {
         }
         counts
     };
-    let (old, new) = (counts(before), counts(after));
+    let (old_counts, new_counts) = (counts(before), counts(after));
     let mut changes = Vec::new();
-    for (key, count) in &old {
-        let now = new.iter().find(|(k, _)| k == key).map_or(0, |(_, c)| *c);
+    for (key, count) in &old_counts {
+        let now = new_counts
+            .iter()
+            .find(|(k, _)| k == key)
+            .map_or(0, |(_, c)| *c);
         if now != *count {
-            changes.push((
-                count - now,
-                format!("  ×{count} → ×{now}  {}", short(key, 200)),
-            ));
+            changes.push((count - now, key, *count, now));
         }
     }
-    for (key, count) in &new {
-        if !old.iter().any(|(k, _)| k == key) {
-            changes.push((-count, format!("  ×0 → ×{count}  {}", short(key, 200))));
+    for (key, count) in &new_counts {
+        if !old_counts.iter().any(|(k, _)| k == key) {
+            changes.push((-count, key, 0, *count));
         }
     }
+    changes.sort_by_key(|(delta, ..)| std::cmp::Reverse(delta.abs()));
     if !changes.is_empty() {
-        changes.sort_by_key(|(delta, _)| std::cmp::Reverse(delta.abs()));
         out.push(format!("statements that changed ({}):", changes.len()));
-        out.extend(changes.into_iter().take(15).map(|(_, line)| line));
+        out.extend(
+            changes
+                .iter()
+                .take(15)
+                .map(|(_, key, was, now)| format!("  ×{was} → ×{now}  {}", short(key, 200))),
+        );
     }
     out.extend(profile::compare(before, after));
-    out.join("\n")
+
+    let side = |doc: &Value, sql: i64| {
+        serde_json::json!({
+            "id": text(doc, "id"), "duration_us": int(doc, "duration"), "sql": sql,
+            "status": text(doc, "status"),
+            "issues": doc.get("issues").and_then(Value::as_array).map_or(0, Vec::len),
+        })
+    };
+    let said = |list: &[&(String, String, Value)]| -> Vec<Value> {
+        list.iter().map(|(_, _, said)| said.clone()).collect()
+    };
+    let structured = serde_json::json!({
+        "before": side(before, before_sql),
+        "after": side(after, after_sql),
+        "issues": {"fixed": said(&gone), "new": said(&added), "still": still},
+        "statements": changes
+            .iter()
+            .map(|(_, key, was, now)| serde_json::json!({"statement": key, "before": was, "after": now}))
+            .collect::<Vec<_>>(),
+    });
+    (out.join("\n"), structured)
 }
 
 #[cfg(test)]

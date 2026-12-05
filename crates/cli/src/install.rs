@@ -26,15 +26,19 @@ them. The `tracepanel` MCP server reads these traces. Use its tools when:
 
 The loop:
 
-1. Reproduce: make the request (curl, a test) with the app running.
-2. `find_traces`, then `get_trace`: the issues, their place in the code and
-   the suggested fix.
-3. Fix the code.
-4. Make the request again: `wait_for_trace` returns its new trace.
-5. `compare_traces` before and after: time, SQL, issues fixed or new.
+1. Before a change, `baseline_save`: each endpoint's time, SQL and issues.
+2. Reproduce: `request` (GET; `request_write` for POST and the like, which
+   asks you first) calls the running app and returns the trace it left.
+3. `get_trace`: the issues, their place in the code and the suggested fix.
+4. Fix the code.
+5. `request` again, then `check`: PASS or FAIL, a line per rule (the budgets
+   in `tracepanel.toml`, the baseline, no errors, no new issues).
+6. `compare_traces` before and after: time, SQL, issues fixed or new.
 
-For CPU time, send the request with the header `X-Tracepanel-Profile: 1`
-(`memory` for memory too), then read it with `get_profile`.";
+Budgets go in `tracepanel.toml`, e.g. `[budgets.\"GET /api/*\"]` with
+`sql_max = 10` and `time_max_ms = 200`; CI runs `tracepanel-agent check`.
+For CPU time, call `request` with `profile: cpu` (`memory` for memory too),
+then read it with `get_profile`.";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Client {
@@ -1132,7 +1136,7 @@ model = \"gpt-5-mini\"
     #[test]
     fn the_block_inserted_updated_and_removed() {
         let block = block();
-        assert_eq!(block.lines().count(), 23);
+        assert_eq!(block.lines().count(), 27);
 
         assert_eq!(
             block_install(None),
