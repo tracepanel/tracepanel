@@ -140,6 +140,7 @@ tracepanel-agent --serve 127.0.0.1:8765
 | --- | --- |
 | `tracepanel-agent --serve HOST:PORT` | runs the agent and serves the console at that address |
 | `tracepanel-agent mcp` | runs the MCP server for AI coding agents |
+| `tracepanel-agent mcp install` | sets the MCP server up for the project's coding agents |
 | `tracepanel-agent licenses` | prints the agent's license and the notices of the code it is built from |
 | `tracepanel-agent --help` | lists the options, such as `--dir` for the store and `--otlp` |
 
@@ -184,14 +185,25 @@ each service uses a Tracepanel SDK or OpenTelemetry.
 ## AI coding agents
 
 The agent runs an MCP server that gives Claude Code, Cursor, VS Code or Codex
-your traces. Add it from your project's directory:
+your traces. Set it up from your project's directory:
 
 ```bash
-claude mcp add --scope project tracepanel -- tracepanel-agent mcp
+tracepanel-agent mcp install
 ```
 
-With the Python SDK under uv, the command is `uv run tracepanel mcp`. With the
-JavaScript SDK, it is `npx @tracepanel/js mcp`.
+It finds the coding agents the project uses by their files and adds the
+server to each one's project config: `.mcp.json` for Claude Code,
+`.cursor/mcp.json`, `.vscode/mcp.json` and `.codex/config.toml`. It keeps
+their other servers, and running it again changes nothing. `--client`
+names the coding agents instead, as in `--client cursor,codex` or `all`. It
+also adds a short block on when to use the tools to `AGENTS.md`, and to
+`CLAUDE.md` when there is one. `--no-instructions` leaves them alone, and
+`tracepanel-agent mcp uninstall` removes what it added.
+
+With the Python SDK under uv, the command to run is `uv run tracepanel mcp`.
+With the JavaScript SDK, it is `npx @tracepanel/js mcp`. `--command` writes it
+into the configs instead, as in
+`tracepanel-agent mcp install --command "uv run tracepanel mcp"`.
 
 The tools find a trace, read it in a few lines, wait for the request the
 coding agent makes and compare the traces before and after a fix. A trace's

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- `tracepanel-agent mcp install` sets the MCP server up for Claude Code,
+  Cursor, VS Code and Codex in the project, with when to use it in
+  `AGENTS.md` and `CLAUDE.md`. `mcp uninstall` takes it out.
+
 ### Changed
 
 - The agent is no longer published to Maven Central: the Java SDK downloads
