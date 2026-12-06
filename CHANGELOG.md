@@ -9,7 +9,7 @@
   `AGENTS.md` and `CLAUDE.md`. `mcp uninstall` takes it out.
 - `mcp install` writes the project's SDK command (`uv run tracepanel mcp`,
   `npx @tracepanel/js mcp`, `go run …`), found from the directory up.
-  `--dir` and `--values` go after `--command` too.
+  `--dir`, `--values` and `--apps` go after `--command` too.
 - MCP: `request` and `request_write` call the app on this machine and return
   the trace it left. `check` says PASS or FAIL against the budgets in
   `tracepanel.toml` and the baseline `baseline_save` keeps.
@@ -18,6 +18,9 @@
 - MCP: `report` writes a change's before and after as Markdown for the PR,
   with both traces as snapshot files in `.tracepanel/reports/`. Answers end
   with a console link to the exact trace, tab and row.
+- MCP Apps, off by default (`mcp --apps`): `get_trace`, `compare_traces` and
+  `report` show the trace in chat apps that render them, such as Claude and
+  ChatGPT. Other clients get the same text.
 
 ### Changed
 

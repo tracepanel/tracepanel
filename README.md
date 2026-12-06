@@ -274,6 +274,19 @@ console's Share makes, to attach to the pull request. Without `--values` the
 snapshots leave the values out, as Share does. Every answer ends with a link
 to the trace, tab and row it names in the console, when the console runs.
 
+### The trace in the chat
+
+Chat apps that render MCP Apps can show the trace itself next to the answer:
+the console's trace page with its call tree, issues, SQL and logs, and before
+and after for `compare_traces` and `report`. Claude (web, desktop, mobile),
+ChatGPT, VS Code Copilot and Goose render them. Claude Code and Codex do not,
+and get the same text as before. It is off by default. Turn it on with
+`--apps`, as in `tracepanel-agent mcp --apps`, or `TRACEPANEL_MCP_APPS=1`.
+`tracepanel-agent mcp install --apps` writes the flag into the configs. The
+viewer reads the trace from the store through the MCP server and loads
+nothing from the network. It leaves the values out, as the answers do,
+unless the server runs with `--values`.
+
 ## Privacy
 
 Traces stay in `.tracepanel/` in your project. Add it to `.gitignore`. The

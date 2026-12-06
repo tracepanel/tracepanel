@@ -4,8 +4,9 @@
 //!
 //! The protocol is rmcp's, the official SDK: both its eras (stateless requests naming their version in `_meta`, and
 //! the earlier `initialize` handshake), discovery, caching hints. What is tracepanel's: the tools (`tools`) and how
-//! their answers read (`compact`).
+//! their answers read (`compact`), and with `--apps`, the trace viewer a chat host shows (`apps`).
 
+mod apps;
 pub mod budgets;
 pub mod check;
 mod compact;
@@ -18,11 +19,14 @@ mod split;
 mod tools;
 mod waits;
 
+pub use apps::{SnapshotData, ViewerPage};
 pub use request::app_url;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestMethod,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, ServerCapabilities,
+    ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
@@ -60,6 +64,8 @@ pub struct Server {
     app_url: Option<String>,
     /// Writes a snapshot as one HTML file, as the console's Share does, for `report`.
     snapshot_file: Option<SnapshotFile>,
+    /// MCP Apps (`--apps`): the trace viewer, for clients that render it.
+    apps: Option<apps::Apps>,
 }
 
 /// A trace shared as one HTML file, as the console's Share makes it:
@@ -80,7 +86,15 @@ impl Server {
             poll: Duration::from_millis(200),
             app_url: None,
             snapshot_file: None,
+            apps: None,
         }
+    }
+
+    /// MCP Apps on (`--apps`): `get_trace`, `compare_traces` and `report` show the trace in the chat of a client that
+    /// renders them, with the viewer `viewer` and the snapshots `snapshot` makes.
+    pub fn with_apps(mut self, snapshot: SnapshotData, viewer: ViewerPage) -> Self {
+        self.apps = Some(apps::Apps::new(snapshot, viewer));
+        self
     }
 
     /// How `report` writes its snapshot files.
@@ -119,6 +133,7 @@ impl Clone for Server {
         let mut server =
             Self::new(self.dir.clone(), self.values).with_app_url(self.app_url.clone());
         server.snapshot_file = self.snapshot_file;
+        server.apps = self.apps.clone();
         server
     }
 }
@@ -128,7 +143,16 @@ struct Handler(Arc<Server>);
 
 impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let capabilities = if self.0.apps.is_some() {
+            ServerCapabilities::builder()
+                .enable_extensions_with(apps::capability())
+                .enable_resources()
+                .enable_tools()
+                .build()
+        } else {
+            ServerCapabilities::builder().enable_tools().build()
+        };
+        ServerConfig::new(capabilities)
             .with_server_info(
                 Implementation::new("tracepanel", env!("CARGO_PKG_VERSION"))
                     .with_title("Tracepanel"),
@@ -139,9 +163,13 @@ impl ServerHandler for Handler {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let tools: Vec<Tool> = serde_json::from_value(tools::list())
+        let mut tools = tools::list();
+        if self.apps(&context).is_some() {
+            tools = apps::tools(tools);
+        }
+        let tools: Vec<Tool> = serde_json::from_value(tools)
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -149,16 +177,28 @@ impl ServerHandler for Handler {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let server = self.0.clone();
         let name = request.name.to_string();
         let args = Value::Object(request.arguments.unwrap_or_default());
+        let apps = self.apps(&context).is_some();
         // SQLite reads (and wait_for_trace's waiting) block: off the async runtime.
-        let answer =
-            tokio::task::spawn_blocking(move || tools::call(&server, &name, &args).ok_or(name))
-                .await
-                .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        let answer = tokio::task::spawn_blocking(move || {
+            let answer = match (&server.apps, name.as_str()) {
+                (Some(on), apps::SNAPSHOT_TOOL) if apps => {
+                    Some(apps::snapshot_part(&server, on, &args))
+                }
+                _ => tools::call(&server, &name, &args),
+            };
+            let answer = match answer {
+                Some(Ok(answer)) if apps => Some(Ok(apps::shown(&name, &args, answer))),
+                answer => answer,
+            };
+            answer.ok_or(name)
+        })
+        .await
+        .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         match answer {
             Ok(Ok(answer)) => {
                 let mut result = CallToolResult::success(vec![ContentBlock::text(answer.text)]);
@@ -173,5 +213,46 @@ impl ServerHandler for Handler {
                 None,
             )),
         }
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        if self.0.apps.is_none() {
+            return Ok(ListResourcesResult::default());
+        }
+        let listed = serde_json::json!({"resources": [apps::resource()]});
+        serde_json::from_value(listed)
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        let Some(on) = self.0.apps.as_ref() else {
+            return Err(ErrorData::method_not_found::<ReadResourceRequestMethod>());
+        };
+        if request.uri != apps::VIEWER {
+            return Err(ErrorData::resource_not_found(
+                format!("no resource {}", request.uri),
+                None,
+            ));
+        }
+        let read = apps::read(on).map_err(|error| ErrorData::internal_error(error, None))?;
+        let read: ReadResourceResult = serde_json::from_value(read)
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        Ok(read.into())
+    }
+}
+
+impl Handler {
+    /// MCP Apps, when the server runs with them and the client of this request renders them.
+    fn apps(&self, context: &RequestContext<RoleServer>) -> Option<&apps::Apps> {
+        let apps = self.0.apps.as_ref()?;
+        apps::rendered(context.client_capabilities().as_ref()).then_some(apps)
     }
 }

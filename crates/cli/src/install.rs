@@ -132,9 +132,10 @@ pub struct Options {
     pub command: Option<Vec<String>>,
     pub force: bool,
     pub instructions: bool,
-    /// `--dir` and `--values`, passed on to `mcp` when the configs run the agent itself.
+    /// `--dir`, `--values` and `--apps`, passed on to `mcp` when the configs run the agent itself.
     pub dir: Option<PathBuf>,
     pub values: bool,
+    pub apps: bool,
 }
 
 /// What a config runs.
@@ -237,6 +238,9 @@ fn server(
     }
     if options.values {
         flags.push("--values".into());
+    }
+    if options.apps {
+        flags.push("--apps".into());
     }
     if let Some(words) = words {
         let server = Server {
@@ -1253,6 +1257,7 @@ model = \"gpt-5-mini\"
             instructions: true,
             dir: Some(".tp".into()),
             values: true,
+            apps: true,
         };
         assert_eq!(
             server(&options, &root, exe, &on_path),
@@ -1263,7 +1268,8 @@ model = \"gpt-5-mini\"
                         "mcp".into(),
                         "--dir".into(),
                         ".tp".into(),
-                        "--values".into()
+                        "--values".into(),
+                        "--apps".into()
                     ],
                 },
                 "no Python, JavaScript or Go project with Tracepanel here; tracepanel-agent is on PATH"
@@ -1274,6 +1280,7 @@ model = \"gpt-5-mini\"
         let bare = Options {
             dir: None,
             values: false,
+            apps: false,
             ..options
         };
         assert_eq!(
@@ -1330,6 +1337,7 @@ model = \"gpt-5-mini\"
             command: Some(split_command("uv run tracepanel mcp").unwrap()),
             dir: Some(".tp".into()),
             values: false,
+            apps: true,
             ..bare.clone()
         };
         assert_eq!(
@@ -1342,7 +1350,8 @@ model = \"gpt-5-mini\"
                         "tracepanel".into(),
                         "mcp".into(),
                         "--dir".into(),
-                        ".tp".into()
+                        ".tp".into(),
+                        "--apps".into()
                     ],
                 },
                 "as given".into(),

@@ -1,6 +1,6 @@
 import { dayTime, duration, Empty, type Snapshot, snapshotSource, type Trace } from "@tracepanel/ui";
 import { TooltipProvider } from "@tracepanel/ui/components/ui/tooltip";
-import { useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { href, type Route, useRoute } from "./routes";
 import { ThemeToggle } from "./Sidebar";
 import { TracePage } from "./TracePage";
@@ -45,8 +45,21 @@ function headingless(variant: "full" | "compact", shown: Shown | null, snapshot:
   return snapshot.traces[shown.id] as Trace;
 }
 
-/** When and how the snapshot was made, and the way back to the shared trace from another. */
-function SnapshotBar({ snapshot, away, named }: { snapshot: Snapshot; away: boolean; named?: Trace | undefined }) {
+/**
+ * When and how the snapshot was made, and the way back to the shared trace from another; then `actions`, else the
+ * console's theme switch.
+ */
+function SnapshotBar({
+  snapshot,
+  away,
+  named,
+  actions,
+}: {
+  snapshot: Snapshot;
+  away: boolean;
+  named?: Trace | undefined;
+  actions?: ReactNode;
+}) {
   const when = dayTime(snapshot.created);
   return (
     <div className="flex shrink-0 flex-wrap items-baseline gap-x-2 border-b bg-muted/40 px-6 py-2 text-sm max-[720px]:px-4">
@@ -62,7 +75,7 @@ function SnapshotBar({ snapshot, away, named }: { snapshot: Snapshot; away: bool
           </a>
         ) : null}
         {/* The console's theme switch: the OS's theme until one is picked, the pick kept for the next snapshot. */}
-        <ThemeToggle compact={true} />
+        {actions ?? <ThemeToggle compact={true} />}
       </span>
     </div>
   );
@@ -70,19 +83,30 @@ function SnapshotBar({ snapshot, away, named }: { snapshot: Snapshot; away: bool
 
 /**
  * The console opened from a snapshot file: its traces, read-only, with no store behind them. Any other page of the
- * console isn't in the file, and says so.
+ * console isn't in the file, and says so. In a chat (the MCP App) `above` goes over it (before and after) and
+ * `actions` in its bar.
  */
-export function SnapshotApp({ snapshot }: { snapshot: Snapshot }) {
+export function SnapshotApp({
+  snapshot,
+  above,
+  actions,
+}: {
+  snapshot: Snapshot;
+  above?: ReactNode;
+  actions?: ReactNode;
+}) {
   const source = useMemo(() => snapshotSource(snapshot), [snapshot]);
   const shown = shownTrace(useRoute(), snapshot);
   const variant = useNarrow() ? "compact" : "full";
   return (
     <TooltipProvider delayDuration={300}>
       <div className="flex h-dvh min-h-0 flex-col">
+        {above}
         <SnapshotBar
           snapshot={snapshot}
           away={shown?.id !== snapshot.root}
           named={headingless(variant, shown, snapshot)}
+          actions={actions}
         />
         {shown ? (
           <TracePage key={shown.id} {...shown} source={source} inSnapshot={true} variant={variant} />

@@ -106,16 +106,17 @@ fn a_project_gets_its_sdks_command() {
             "--dir",
             ".tp",
             "--values",
+            "--apps",
         ],
     );
 
     assert_eq!(code, 0);
     assert_eq!(
         out,
-        "Command: uv run tracepanel mcp --dir .tp --values (pyproject.toml, uv.lock: a Python project with uv)
+        "Command: uv run tracepanel mcp --dir .tp --values --apps (pyproject.toml, uv.lock: a Python project with uv)
 No coding agent's files here: setting up Claude Code. For others: tracepanel-agent mcp install --client cursor, vscode, codex or all
 .mcp.json: added for Claude Code
-  \"mcpServers\": { \"tracepanel\": {\"type\": \"stdio\", \"command\": \"uv\", \"args\": [\"run\", \"tracepanel\", \"mcp\", \"--dir\", \".tp\", \"--values\"]} }
+  \"mcpServers\": { \"tracepanel\": {\"type\": \"stdio\", \"command\": \"uv\", \"args\": [\"run\", \"tracepanel\", \"mcp\", \"--dir\", \".tp\", \"--values\", \"--apps\"]} }
 Claude Code asks to approve the servers in .mcp.json the first time it starts here.
 "
     );
