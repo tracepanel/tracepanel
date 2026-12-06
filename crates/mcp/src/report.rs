@@ -14,7 +14,6 @@ use crate::split;
 use crate::tools::{Answer, Refusal, document, required, string};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use tracepanel_store_local::no_remote;
 
 /// Statements listed, at most.
 const STATEMENTS: usize = 8;
@@ -193,15 +192,10 @@ fn write_snapshots(
     let mut written = Vec::new();
     for (side, doc) in docs {
         let id = text(doc, "id");
-        let snapshot = server
-            .reader
-            .snapshot(id, server.values, &no_remote)
-            .map_err(|error| format!("the store can't be read: {error}"))?
+        // The console's Share file of the trace: its own console left out of the other projects it asks.
+        let console = server.console().0.unwrap_or_default();
+        let page = file(&server.reader, id, server.values, None, Some(&console))?
             .ok_or_else(|| format!("trace {id} is no longer stored"))?;
-        let page = file(
-            &snapshot,
-            &format!("{} · Tracepanel snapshot", text(doc, "name")),
-        )?;
         let path = folder.join(format!("{name}-{side}.html"));
         std::fs::write(&path, &page).map_err(|error| format!("{}: {error}", path.display()))?;
         written.push((side, path, page.len()));

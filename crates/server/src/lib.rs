@@ -60,7 +60,7 @@ pub fn router(reader: Reader, activity: Activity) -> Router {
         .route("/api/traces/{id}/logs", get(trace_logs))
         .route("/api/traces/{id}/calls", get(trace_calls))
         .route("/api/traces/{id}/issues", get(trace_issues))
-        .route("/api/snapshot/{id}", get(snapshot))
+        .route("/api/snapshot/{id}", get(snapshot).post(snapshot_page))
         .route("/api/counts", get(counts))
         .route("/api/capabilities", get(capabilities))
         .route("/api/app", get(app))
@@ -358,10 +358,15 @@ async fn related(State(reader): State<Shared>, Path(id): Path<String>) -> Respon
 
 /// Other projects' traces for the calls of a trace that no trace here answered, as the chain takes them: (the call's
 /// span, the trace, the project). Blocking: asks the other agents on this machine.
-fn neighbours_served(reader: &Reader, id: &str) -> ServedCalls {
-    let Some((_, console)) = IDENTITY.get() else {
-        return Ok(Vec::new());
-    };
+fn served_by_neighbours(reader: &Reader, id: &str) -> ServedCalls {
+    match IDENTITY.get() {
+        Some((_, console)) => neighbours_served(reader, id, console),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The calls of trace `id` other projects' agents answered: their consoles asked, all but `console` (this agent's).
+fn neighbours_served(reader: &Reader, id: &str, console: &str) -> ServedCalls {
     let unanswered = reader.unanswered_calls(id)?;
     if unanswered.is_empty() {
         return Ok(Vec::new());
@@ -407,7 +412,7 @@ fn scope_of(query: &HashMap<String, String>) -> (bool, Selection) {
 /// A trace's chain, as the scope asks for it; none when the trace isn't stored.
 async fn chain_of(reader: &Shared, id: String, whole: bool) -> Result<Option<Chain>, Failure> {
     read(reader, move |reader| {
-        Ok(reader.chain(&id, whole, &|owner| neighbours_served(reader, owner))?)
+        Ok(reader.chain(&id, whole, &|owner| served_by_neighbours(reader, owner))?)
     })
     .await
 }
@@ -573,13 +578,64 @@ async fn snapshot(
     }
     let values = query.get("values").is_some_and(|value| value == "1");
     match read(&reader, move |reader| {
-        Ok(reader.snapshot(&id, values, &|owner| neighbours_served(reader, owner))?)
+        Ok(reader.snapshot(&id, values, &|owner| served_by_neighbours(reader, owner))?)
     })
     .await
     {
         Ok(Some(snapshot)) => json_response(StatusCode::OK, snapshot.to_string()),
         Ok(None) => not_found(),
         Err(failure) => failure.into_response(),
+    }
+}
+
+/// A trace shared as one HTML file (`snapshot_file`), as the console's Share downloads it: `{"values": true}` keeps
+/// what otherwise stays local, `plans` the query plans the console fetched for it.
+async fn snapshot_page(
+    State(reader): State<Shared>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if !is_id(&id) {
+        return not_found();
+    }
+    let asked: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(asked) => asked,
+            Err(error) => {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": format!("not JSON: {error}")}).to_string(),
+                );
+            }
+        }
+    };
+    let values = asked["values"] == true;
+    let console = IDENTITY.get().map(|(_, console)| console.clone());
+    let reader = reader.clone();
+    let made = tokio::task::spawn_blocking(move || {
+        snapshot_file(&reader, &id, values, asked.get("plans"), console.as_deref())
+    })
+    .await;
+    match made {
+        Ok(Ok(Some(page))) => (
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            page,
+        )
+            .into_response(),
+        Ok(Ok(None)) => not_found(),
+        Ok(Err(error)) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": error}).to_string(),
+        ),
+        Err(error) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": error.to_string()}).to_string(),
+        ),
     }
 }
 

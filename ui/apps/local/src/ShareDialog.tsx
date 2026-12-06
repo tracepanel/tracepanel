@@ -1,12 +1,4 @@
-import {
-  type DataSource,
-  type ExplainPlan,
-  Hint,
-  type Snapshot,
-  snapshotFile,
-  type Trace,
-  type TraceViewProps,
-} from "@tracepanel/ui";
+import { type DataSource, type ExplainPlan, Hint, type Trace, type TraceViewProps } from "@tracepanel/ui";
 import { Button } from "@tracepanel/ui/components/ui/button";
 import { Checkbox } from "@tracepanel/ui/components/ui/checkbox";
 import {
@@ -47,14 +39,6 @@ function fileName(trace: Trace): string {
   return `tracepanel-${name || "trace"}-${trace.id.slice(-6).toLowerCase()}.html`;
 }
 
-/** The snapshot of a trace from the source, with the plans of its slow queries when it has values. */
-async function loadSnapshot(traceId: string, source: DataSource, values: boolean): Promise<[Snapshot, Trace]> {
-  const snapshot = await source.snapshot?.(traceId, values);
-  const trace = snapshot?.traces[traceId] as Trace | undefined;
-  if (!(snapshot && trace)) throw new Error("This trace is no longer stored.");
-  return [snapshot, trace];
-}
-
 /** Hand a file to the browser as a download. */
 function save(file: Blob, name: string): void {
   const url = URL.createObjectURL(file);
@@ -66,11 +50,16 @@ function save(file: Blob, name: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-/** Make the snapshot file and download it. */
+const GONE = "This trace is no longer stored.";
+
+/** Have the agent make the snapshot file, with the plans of the slow queries when it has values, and download it. */
 async function downloadSnapshot(traceId: string, source: DataSource, values: boolean): Promise<void> {
-  const [snapshot, trace] = await loadSnapshot(traceId, source, values);
-  if (values) snapshot.plans = await plansOf(trace, source);
-  save(await snapshotFile(snapshot, `${trace.name} · Tracepanel snapshot`), fileName(trace));
+  const trace = await source.getTrace(traceId);
+  if (!trace) throw new Error(GONE);
+  const plans = values ? await plansOf(trace, source) : undefined;
+  const file = await source.snapshotFile?.(traceId, values, plans);
+  if (!file) throw new Error(GONE);
+  save(file, fileName(trace));
 }
 
 function ValuesOption({
@@ -194,7 +183,7 @@ export function ShareAction({
   compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  if (!(traceId && source.snapshot)) return null;
+  if (!(traceId && source.snapshotFile)) return null;
   return (
     <>
       <ShareButton compact={compact} onClick={() => setOpen(true)} />
@@ -210,7 +199,7 @@ export function withShare(
   actions: TraceViewProps["actions"],
   shareable: boolean,
 ): TraceViewProps["actions"] {
-  if (!shareable || !source.snapshot) return actions;
+  if (!shareable || !source.snapshotFile) return actions;
   const share = <ShareAction traceId={trace.id} source={source} />;
   if (typeof actions !== "function") {
     return (

@@ -1,8 +1,8 @@
-//! A snapshot as one HTML file, as the console's Share downloads it (`snapshotFile` in
-//! `ui/packages/ui/src/snapshot.ts`): the console's script and stylesheet (its fonts inside) and the snapshot, each
-//! gzipped and base64 in a script tag a small loader unpacks. Nothing in it loads from anywhere: it opens in any
-//! browser, with no agent and no network. The browser builds it from the page it runs in; the agent (the MCP server's
-//! `report`) from the UI it embeds, the same files.
+//! A trace as one HTML file to share: the console's script and stylesheet (its fonts inside) and the trace's
+//! snapshot (`Reader::snapshot`), each gzipped and base64 in a script tag a small loader unpacks. Nothing in it loads
+//! from anywhere: it opens in any browser, with no agent and no network, and the console in it reads the snapshot
+//! (`readSnapshot` in `ui/packages/ui/src/snapshot.ts`). The one builder: the console's Share asks for it
+//! (`POST api/snapshot/{id}`), the MCP server's `report` calls it.
 
 use crate::Assets;
 use base64::Engine;
@@ -11,11 +11,12 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde_json::Value;
 use std::io::Write;
+use tracepanel_store_local::Reader;
 
 /// Where the console finds the snapshot it was opened from (`readSnapshot`).
 const GLOBAL: &str = "__TRACEPANEL_SNAPSHOT__";
 
-/// The loader (snapshot.ts's `LOADER`): unpacks the data, the stylesheet and the script, puts the data where the
+/// The loader: unpacks the data, the stylesheet and the script, puts the data where the
 /// console finds it, then runs the console.
 const LOADER: &str = r#"const unpack = (text) =>
   new Response(
@@ -29,11 +30,13 @@ style.textContent = css;
 document.head.append(style);
 await import(URL.createObjectURL(new Blob([js], { type: "text/javascript" })));"#;
 
-/// The page's ground until the stylesheet is unpacked (snapshot.ts's `GROUND`).
+/// The page's ground until the loader has unpacked the stylesheet: each theme's --tp-bg (styles.css), at zero
+/// specificity, so the stylesheet wins.
 const GROUND: &str = r#":where(:root) { color-scheme: dark; background: #0a0c11; }
 :where(:root[data-theme="light"]) { color-scheme: light; background: #fff; }"#;
 
-/// The theme before the first paint (snapshot.ts's `THEME_SCRIPT`): the stored choice, else the OS's.
+/// The theme before the first paint, as the console's theme.ts sets it in a snapshot: the choice stored by its
+/// switch, else the OS's. Storage blocked (a file opened in a locked-down browser): the OS's.
 const THEME_SCRIPT: &str = r#"<script>(() => {
   let choice = null;
   try {
@@ -99,7 +102,7 @@ fn escape_html(text: &str) -> String {
 }
 
 /// The console as one HTML file with `snapshot` (as `Reader::snapshot` makes it) inside, titled `title`.
-pub fn snapshot_file(snapshot: &Value, title: &str) -> Result<String, String> {
+fn page(snapshot: &Value, title: &str) -> Result<String, String> {
     let index = text_asset("index.html")?;
     let icon = attribute(&index, "<link rel=\"icon\"", "href").unwrap_or("");
     let css = inline_styles(text_asset("tracepanel.min.css")?)?;
@@ -139,6 +142,33 @@ pub fn snapshot_file(snapshot: &Value, title: &str) -> Result<String, String> {
     ))
 }
 
+/// A trace's snapshot as one HTML file: its chain with other projects' traces (their agents' consoles asked, this
+/// agent's own console `console` left out), and the query plans the console fetched for it (`plans`, by
+/// `<trace id>/<span id>`, kept with `values` only: EXPLAIN runs on the values). None when the trace isn't stored.
+pub fn snapshot_file(
+    reader: &Reader,
+    id: &str,
+    values: bool,
+    plans: Option<&Value>,
+    console: Option<&str>,
+) -> Result<Option<String>, String> {
+    let remote = |owner: &str| match console {
+        Some(console) => crate::neighbours_served(reader, owner, console),
+        None => Ok(Vec::new()),
+    };
+    let Some(mut snapshot) = reader
+        .snapshot(id, values, &remote)
+        .map_err(|error| format!("the store can't be read: {error}"))?
+    else {
+        return Ok(None);
+    };
+    if values && let Some(plans) = plans.filter(|plans| plans.is_object()) {
+        snapshot["plans"] = plans.clone();
+    }
+    let name = snapshot["traces"][id]["name"].as_str().unwrap_or("trace");
+    page(&snapshot, &format!("{name} · Tracepanel snapshot")).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,20 +184,10 @@ mod tests {
     }
 
     #[test]
-    fn the_file_is_the_one_the_console_downloads() {
-        // The browser's twin: the same loader, ground and theme script, so the file opens the same way.
-        let twin = include_str!("../../../ui/packages/ui/src/snapshot.ts");
-        for part in [LOADER, GROUND, THEME_SCRIPT] {
-            assert!(twin.contains(part), "snapshot.ts no longer has:\n{part}");
-        }
-        assert!(twin.contains(&format!("const GLOBAL = \"{GLOBAL}\";")));
-    }
-
-    #[test]
     fn a_snapshot_file_holds_everything_it_needs() {
         let snapshot = serde_json::json!({"format": 1, "root": "A", "traces": {}});
 
-        let file = snapshot_file(&snapshot, "GET /a<b> · Tracepanel snapshot").unwrap();
+        let file = page(&snapshot, "GET /a<b> · Tracepanel snapshot").unwrap();
 
         assert!(file.contains("<title>GET /a&#60;b&#62; · Tracepanel snapshot</title>"));
         let start = file.find("id=\"tracepanel-snapshot\">").unwrap() + 25;

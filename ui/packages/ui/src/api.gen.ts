@@ -135,7 +135,8 @@ export interface paths {
         /** A trace to share, with its whole chain of calls, the traces linked to it and the links of each: what the console writes into a snapshot file, which opens without the agent. */
         get: operations["traceSnapshot"];
         put?: never;
-        post?: never;
+        /** The trace shared as one HTML file: the console with the snapshot inside, which opens in any browser with no agent and no network. What the console's Share downloads and the MCP server's `report` writes. */
+        post: operations["traceSnapshotFile"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2916,6 +2917,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Snapshot"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+        };
+    };
+    traceSnapshotFile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description Keep what otherwise stays on this machine, as `values=1` of the snapshot's data.
+                     * @default false
+                     */
+                    values?: boolean;
+                    /** @description The query plans the console fetched for the trace, by `<trace id>/<span id>`: kept with `values` only. */
+                    plans?: {
+                        [key: string]: components["schemas"]["ExplainPlan"];
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description The snapshot file. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
                 };
             };
             404: components["responses"]["NotFound"];

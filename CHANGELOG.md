@@ -18,6 +18,8 @@
 
 ### Changed
 
+- Share gets its file from the agent, which makes it for `report` too. A
+  snapshot with values shows the query plans it carries.
 - The agent is no longer published to Maven Central: the Java SDK downloads
   it from npm, as the other SDKs do. Versions already there stay.
 

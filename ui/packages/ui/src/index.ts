@@ -70,7 +70,7 @@ export { SEGMENT_TRACK, type Segment, Segmented, SegmentLabel, segmentClass } fr
 export { SERVICE_KINDS, ServiceIcon, serviceWhere, systemName } from "./ServiceMap";
 export { SqlCode } from "./SqlCode";
 export { SqlList } from "./SqlList";
-export { readSnapshot, type Snapshot, snapshotFile, snapshotSource, withSnapshots } from "./snapshot";
+export { readSnapshot, type Snapshot, snapshotSource, withSnapshots } from "./snapshot";
 export {
   type DataSource,
   httpSource,

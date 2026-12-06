@@ -62,9 +62,11 @@ pub struct Server {
     snapshot_file: Option<SnapshotFile>,
 }
 
-/// A snapshot (`Reader::snapshot`) as one HTML file titled the second argument: the console's
-/// `tracepanel_server::snapshot_file`, given by the binary (the console's UI is the server's).
-pub type SnapshotFile = fn(&Value, &str) -> Result<String, String>;
+/// A trace shared as one HTML file, as the console's Share makes it:
+/// `tracepanel_server::snapshot_file`, given by the binary (the console's UI is the server's): the store, the trace,
+/// with values, the query plans, this agent's console. None when the trace isn't stored.
+pub type SnapshotFile =
+    fn(&Reader, &str, bool, Option<&Value>, Option<&str>) -> Result<Option<String>, String>;
 
 impl Server {
     /// The server for the store in `dir` (`.tracepanel`).
