@@ -1,6 +1,6 @@
 //! The MCP server: what the project's traces say, for an AI coding agent (Claude Code, Cursor, Codex…), over stdio
-//! (`tracepanel-agent mcp`). It reads the store directly; `request` calls the app on this machine, and `baseline_save`
-//! writes a baseline next to the store for `check`.
+//! (`tracepanel-agent mcp`). It reads the store directly; `request` calls the app on this machine, `baseline_save`
+//! writes a baseline next to the store for `check`, and `report` writes its snapshot files next to it.
 //!
 //! The protocol is rmcp's, the official SDK: both its eras (stateless requests naming their version in `_meta`, and
 //! the earlier `initialize` handshake), discovery, caching hints. What is tracepanel's: the tools (`tools`) and how
@@ -9,7 +9,9 @@
 pub mod budgets;
 pub mod check;
 mod compact;
+mod links;
 mod profile;
+mod report;
 mod request;
 mod shares;
 mod split;
@@ -41,8 +43,10 @@ const INSTRUCTIONS: &str = "Tracepanel records what the app does on each request
     memory profiles it); request_write sends POST, PUT, PATCH or DELETE, after the user agrees. check gives a \
     verdict, PASS or FAIL with a line per rule: the project's budgets ([budgets] in tracepanel.toml), the baseline \
     baseline_save keeps (save it before a change), else no errors and no new issues since the endpoint's previous \
-    trace; check after each fix. Answers leave out SQL parameters and variables' values \
-    unless the server was started with --values.";
+    trace; check after each fix. Once a change is verified, call report with the traces before and after and show \
+    its Markdown to the user (for the PR or the chat): what changed, where in the code, console links and snapshot \
+    files to attach. Answers end with a console link to what they name. Answers and snapshots leave out SQL \
+    parameters and variables' values unless the server was started with --values.";
 
 pub struct Server {
     reader: Reader,
@@ -54,7 +58,15 @@ pub struct Server {
     poll: Duration,
     /// Where the app listens (`--app-url`), for `request`; else the store's newest request says.
     app_url: Option<String>,
+    /// Writes a snapshot as one HTML file, as the console's Share does, for `report`.
+    snapshot_file: Option<SnapshotFile>,
 }
+
+/// A trace shared as one HTML file, as the console's Share makes it:
+/// `tracepanel_server::snapshot_file`, given by the binary (the console's UI is the server's): the store, the trace,
+/// with values, the query plans, this agent's console. None when the trace isn't stored.
+pub type SnapshotFile =
+    fn(&Reader, &str, bool, Option<&Value>, Option<&str>) -> Result<Option<String>, String>;
 
 impl Server {
     /// The server for the store in `dir` (`.tracepanel`).
@@ -67,7 +79,14 @@ impl Server {
             values,
             poll: Duration::from_millis(200),
             app_url: None,
+            snapshot_file: None,
         }
+    }
+
+    /// How `report` writes its snapshot files.
+    pub fn with_snapshot_file(mut self, write: SnapshotFile) -> Self {
+        self.snapshot_file = Some(write);
+        self
     }
 
     /// The app's address, for `request`: checked by `app_url` first.
@@ -77,10 +96,10 @@ impl Server {
     }
 
     /// The console of the agent serving this store, if one does: answers end with a link a person can open.
-    fn console_url(&self) -> Option<String> {
-        let url = std::fs::read_to_string(self.dir.join("console.addr")).ok()?;
+    fn console(&self) -> links::Console {
+        let url = std::fs::read_to_string(self.dir.join("console.addr")).unwrap_or_default();
         let url = url.trim();
-        (!url.is_empty()).then(|| url.to_owned())
+        links::Console((!url.is_empty()).then(|| url.to_owned()))
     }
 
     /// Answers on `input` and `output` (stdin and stdout) until the client goes away.
@@ -97,7 +116,10 @@ impl Server {
 
 impl Clone for Server {
     fn clone(&self) -> Self {
-        Self::new(self.dir.clone(), self.values).with_app_url(self.app_url.clone())
+        let mut server =
+            Self::new(self.dir.clone(), self.values).with_app_url(self.app_url.clone());
+        server.snapshot_file = self.snapshot_file;
+        server
     }
 }
 

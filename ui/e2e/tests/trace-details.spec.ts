@@ -1,5 +1,6 @@
 // Inside a trace: a span's details, the tabs, Explore's ways out, and the snapshot a person can send.
 import { readFileSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
 import type { Page } from "@playwright/test";
 import { traceId } from "../app.ts";
 import { expect, test } from "../fixtures.ts";
@@ -174,4 +175,77 @@ test("Share downloads one HTML file that shows the trace with no agent behind it
   await expect(offline.getByRole("heading", { level: 2, name: "/api/posts" })).toBeVisible();
   // With no theme chosen, the system's of whoever opens it: here a light one.
   await expect(offline.locator("html")).toHaveAttribute("data-theme", "light");
+});
+
+/** The snapshot a shared file carries, unpacked as its loader does. */
+function carried(file: string): { values: boolean; plans?: Record<string, unknown> } {
+  const html = readFileSync(file, "utf8");
+  const packed = /<script type="application\/json" id="tracepanel-snapshot">(.*?)<\/script>/s.exec(html)?.[1] ?? "{}";
+  const data = (JSON.parse(packed) as { data: string }).data;
+  return JSON.parse(gunzipSync(Buffer.from(data, "base64")).toString("utf8"));
+}
+
+test("Share with values asks the agent for the file with the plans of the trace's slow queries, which it shows", async ({
+  page,
+  context,
+}, info) => {
+  let slow = { trace: "", span: "" };
+  // The trace as if one of its queries were slow, and an app that explains it.
+  await page.route(/\/api\/traces\/[0-9A-Z]{26}(\?.*)?$/, async (route) => {
+    const answer = await route.fetch();
+    const trace = (await answer.json()) as { id: string; spans: { id: string; kind: string }[]; issues: unknown[] };
+    const query = trace.spans.find((span) => span.kind === "sql")?.id ?? "";
+    slow = { trace: trace.id, span: query };
+    // biome-ignore-start lint/style/useNamingConvention: the trace format.
+    trace.issues.push({
+      fingerprint: "slow-e2e",
+      fingerprint_version: 1,
+      kind: "slow-sql",
+      title: "Slow query · SELECT post",
+      culprit: null,
+      hint: null,
+      count: 1,
+      span_ids: [query],
+    });
+    // biome-ignore-end lint/style/useNamingConvention: the trace format.
+    await route.fulfill({ response: answer, json: trace });
+  });
+  await page.route("**/api/explain?*", (route) =>
+    route.fulfill({
+      json: {
+        vendor: "sqlite",
+        alias: "default",
+        analyzed: false,
+        lines: [{ depth: 0, text: "SCAN post", warning: null }],
+      },
+    }),
+  );
+  await openPostsTrace(page);
+  const asked = page.waitForRequest(
+    (request) => request.method() === "POST" && request.url().includes("/api/snapshot/"),
+  );
+  await page.getByRole("button", { name: "Share" }).click();
+  const dialog = page.getByRole("dialog", { name: "Share this trace" });
+  await dialog.getByRole("checkbox").check();
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    dialog.getByRole("button", { name: "Download snapshot" }).click(),
+  ]);
+  const file = info.outputPath(download.suggestedFilename());
+  await download.saveAs(file);
+
+  const body = (await asked).postDataJSON() as { values: boolean; plans: Record<string, { lines: unknown[] }> };
+  expect(body.values).toBe(true);
+  expect(Object.keys(body.plans)).toHaveLength(1);
+  const snapshot = carried(file);
+  expect(snapshot.values).toBe(true);
+  expect(snapshot.plans).toEqual(body.plans);
+
+  // The file shows the plan where its query is, with no app to run EXPLAIN.
+  const offline = await context.newPage();
+  await offline.route("http://127.0.0.1/**", (route) => route.abort());
+  await offline.goto(`file://${file}#/t/${slow.trace}?tab=tree&span=${slow.span}`);
+  await offline.getByRole("button", { name: "Explain", exact: true }).click();
+
+  await expect(offline.locator(".tp-plan-line")).toHaveText(["SCAN post"]);
 });

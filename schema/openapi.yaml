@@ -209,6 +209,41 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Snapshot" }
         "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      operationId: traceSnapshotFile
+      summary: >-
+        The trace shared as one HTML file: the console with the snapshot inside, which opens in any browser with no
+        agent and no network. What the console's Share downloads and the MCP server's `report` writes.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[0-9A-Z]{26}$" }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                values:
+                  type: boolean
+                  default: false
+                  description: >-
+                    Keep what otherwise stays on this machine, as `values=1` of the snapshot's data.
+                plans:
+                  type: object
+                  description: >-
+                    The query plans the console fetched for the trace, by `<trace id>/<span id>`: kept with
+                    `values` only.
+                  additionalProperties: { $ref: "#/components/schemas/ExplainPlan" }
+      responses:
+        "200":
+          description: The snapshot file.
+          content:
+            text/html:
+              schema: { type: string }
+        "404": { $ref: "#/components/responses/NotFound" }
   /traces/overview:
     get:
       operationId: tracesOverview

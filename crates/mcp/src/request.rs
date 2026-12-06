@@ -289,9 +289,10 @@ pub(crate) fn request(server: &Server, args: &Value, write: bool) -> Result<Stri
     out.push_str(&format!(
         "\n\nget_trace id:{id} for what it did; check trace:{id} for a verdict"
     ));
-    if let Some(console) = server.console_url() {
-        out.push_str(&format!("\nconsole: {console}#/t/{id}"));
-    }
+    out.push_str(&format!(
+        "\n{}",
+        crate::tools::trace_links(server, &doc, crate::links::trace_tab(&doc))
+    ));
     Ok(out)
 }
 

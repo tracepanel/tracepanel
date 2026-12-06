@@ -1,5 +1,4 @@
 import { type RowCounts, withChain } from "./lib/chainCounts";
-import type { Snapshot } from "./snapshot";
 import type {
   App,
   AwsCall,
@@ -138,8 +137,11 @@ export interface DataSource {
   searchSpec(): Promise<SearchSpec>;
   /** Delete everything stored; resolves to how many traces. Optional: a source may not offer it. */
   clearStore?: () => Promise<number>;
-  /** A trace to share and what is linked to it; with `values`, what otherwise stays local. Optional too. */
-  snapshot?: (traceId: string, values: boolean) => Promise<Snapshot | null>;
+  /**
+   * A trace shared as one HTML file, made by the agent: with `values`, what otherwise stays local and `plans`, the
+   * query plans fetched for it (by `<trace id>/<span id>`). Null when the trace is gone. Optional too.
+   */
+  snapshotFile?: (traceId: string, values: boolean, plans?: Record<string, ExplainPlan>) => Promise<Blob | null>;
 }
 
 async function getJson<T>(url: URL): Promise<T | null> {

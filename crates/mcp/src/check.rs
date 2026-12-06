@@ -108,7 +108,7 @@ fn target(doc: &Value) -> Target<'_> {
     }
 }
 
-fn doc_label(doc: &Value) -> String {
+pub(crate) fn doc_label(doc: &Value) -> String {
     let target = target(doc);
     label(
         target.kind,
@@ -258,7 +258,7 @@ struct Group {
 }
 
 /// A path as a person reads it: from the current directory when under it.
-fn shown(path: &Path) -> String {
+pub(crate) fn shown(path: &Path) -> String {
     std::env::current_dir()
         .ok()
         .and_then(|here| path.strip_prefix(here).ok().map(Path::to_path_buf))

@@ -17,7 +17,7 @@ const VERSIONS: [&str; 5] = [
     "2025-11-25",
     "2026-07-28",
 ];
-const TOOLS: [&str; 14] = [
+const TOOLS: [&str; 15] = [
     "find_traces",
     "get_trace",
     "get_profile",
@@ -32,6 +32,7 @@ const TOOLS: [&str; 14] = [
     "request_write",
     "check",
     "baseline_save",
+    "report",
 ];
 
 fn example(name: &str) -> Value {
@@ -147,9 +148,17 @@ async fn tool(server: &Server, name: &str, arguments: Value) -> (String, bool) {
     let text = result["content"][0]["text"]
         .as_str()
         .unwrap_or_else(|| panic!("{}", replies[0]));
+    // The console's line every answer ends with: `every_answer_ends_with_a_console_link` reads it.
+    let text = text
+        .strip_suffix(NOT_RUNNING)
+        .map_or(text, |text| text.trim_end_matches('\n'));
     // Times relative to now: the same in every run once named.
     (named_ago(text), result["isError"].as_bool().unwrap())
 }
+
+/// What an answer ends with when no agent serves the console.
+const NOT_RUNNING: &str = "console: not running; the agent the app starts serves it, or \
+    `tracepanel-agent --serve 127.0.0.1:8765` in the project";
 
 /// `12s ago`, `3d ago` → `<ago>`.
 fn named_ago(text: &str) -> String {
@@ -327,12 +336,17 @@ async fn every_tool_says_what_it_changes_and_takes() {
             "baseline_save" => json!({
                 "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false,
             }),
+            // A new folder of files under .tracepanel/reports each time.
+            "report" => json!({
+                "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false,
+            }),
             _ => json!({"readOnlyHint": true, "openWorldHint": false}),
         };
         assert_eq!(tool["annotations"], annotations, "{}", tool["name"]);
         assert_eq!(
             tool.get("outputSchema").is_some(),
-            ["find_traces", "compare_traces", "check"].contains(&tool["name"].as_str().unwrap()),
+            ["find_traces", "compare_traces", "check", "report"]
+                .contains(&tool["name"].as_str().unwrap()),
             "{}",
             tool["name"]
         );
@@ -774,16 +788,99 @@ async fn without_a_store_it_says_how_to_get_one() {
     assert!(!dir.exists(), "reading never creates the store");
 }
 
+/// The lines an answer ends with, from its last blank line on: its console link.
+fn ending(text: &str) -> &str {
+    text.rsplit_once("\n\n").map_or(text, |(_, end)| end)
+}
+
 #[tokio::test]
-async fn answers_link_to_the_console_when_an_agent_serves_it() {
+async fn answers_link_to_exactly_what_they_name_in_the_console() {
     let dir = store("console", &examples());
     std::fs::write(dir.join("console.addr"), "http://127.0.0.1:8765/\n").unwrap();
-    let (text, _) = tool(&Server::new(dir, false), "get_trace", json!({"id": FIXED})).await;
+    let server = Server::new(dir, false);
+    let calls = [
+        ("get_trace", json!({"id": N_PLUS_ONE})),
+        ("get_trace", json!({"id": FIXED})),
+        ("get_trace", json!({"id": ERROR})),
+        ("get_trace", json!({"id": N_PLUS_ONE, "focus": "sql"})),
+        (
+            "compare_traces",
+            json!({"before": N_PLUS_ONE, "after": FIXED}),
+        ),
+        ("check", json!({"trace": N_PLUS_ONE})),
+        ("find_traces", json!({"query": "has:n+1 status>=200"})),
+        ("list_issues", json!({"query": "kind:n+1"})),
+        ("get_issue", json!({"fingerprint": "d119e52c4da5791b"})),
+        ("list_endpoints", json!({})),
+        ("list_calls", json!({"query": "system:sql op:select"})),
+        ("list_calls", json!({"trace": N_PLUS_ONE})),
+        ("search_logs", json!({"query": "level>=warning"})),
+        ("search_logs", json!({"trace": FIXED})),
+    ];
+    let mut endings = Vec::new();
+    for (name, arguments) in calls {
+        let (text, _) = tool(&server, name, arguments).await;
+        endings.push(format!("{name}: {}", ending(&text)));
+    }
 
-    assert!(
-        text.ends_with("\n\nconsole: http://127.0.0.1:8765/#/t/01M4GPC1ESW50X1ZHJJ3ZNP7VM"),
-        "{text}"
+    assert_eq!(
+        endings.join("\n"),
+        "get_trace: console: http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=issues
+  N+1: 50 similar queries · SELECT auth_user: http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=tree&span=01M4GPC1BN9BSYX57N97NFW93B
+  N+1: 50 similar queries · SELECT blog_category: http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=tree&span=01M4GPC1BPXJWCFATDZFSHCCXZ
+  N+1: 50 similar queries · SELECT blog_tag: http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=tree&span=01M4GPC1BPF9VY56GM9G1TGJP9
+get_trace: console: http://127.0.0.1:8765/#/t/01M4GPC1ESW50X1ZHJJ3ZNP7VM?tab=tree
+get_trace: console: http://127.0.0.1:8765/#/t/01M4GPC3BF07PDY3T2QJEPN5YZ?tab=error
+  ZeroDivisionError: division by zero: http://127.0.0.1:8765/#/t/01M4GPC3BF07PDY3T2QJEPN5YZ?tab=tree&span=01M4GPC3BF87PJ8PEQ6YZ8XMJT
+get_trace: console: http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=sql
+compare_traces: console before: http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=issues
+console after:  http://127.0.0.1:8765/#/t/01M4GPC1ESW50X1ZHJJ3ZNP7VM?tab=tree
+check: console: http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=issues
+find_traces: console: http://127.0.0.1:8765/#/traces?q=has%3An%2B1+status%3E%3D200
+list_issues: console: http://127.0.0.1:8765/#/issues?q=kind%3An%2B1
+get_issue: console: http://127.0.0.1:8765/#/issue/d119e52c4da5791b?in=errors
+list_endpoints: console: http://127.0.0.1:8765/#/endpoints
+list_calls: console: http://127.0.0.1:8765/#/calls/sql?q=op%3Aselect
+list_calls: console: http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=sql
+search_logs: console: http://127.0.0.1:8765/#/logs?q=level%3E%3Dwarning
+search_logs: console: http://127.0.0.1:8765/#/t/01M4GPC1ESW50X1ZHJJ3ZNP7VM?tab=logs"
     );
+}
+
+#[tokio::test]
+async fn without_a_console_answers_say_how_to_start_one() {
+    let server = Server::new(store("no-console", &examples()), false);
+
+    for (name, arguments) in [
+        ("get_trace", json!({"id": N_PLUS_ONE})),
+        ("get_profile", json!({"id": N_PLUS_ONE})),
+        (
+            "compare_traces",
+            json!({"before": N_PLUS_ONE, "after": FIXED}),
+        ),
+        ("check", json!({"trace": N_PLUS_ONE})),
+        ("find_traces", json!({})),
+        ("list_issues", json!({})),
+        ("get_issue", json!({"fingerprint": "d119e52c4da5791b"})),
+        ("list_endpoints", json!({})),
+        ("list_calls", json!({})),
+        ("list_calls", json!({"trace": N_PLUS_ONE})),
+        ("search_logs", json!({})),
+        ("search_logs", json!({"trace": FIXED})),
+    ] {
+        let result = tool_result(&server, name, arguments).await;
+        let text = result["content"][0]["text"].as_str().unwrap();
+
+        if result["isError"] == true {
+            // Without a profile, it says how to get one, and nothing is named.
+            assert_eq!(name, "get_profile", "{text}");
+            continue;
+        }
+        assert!(
+            text.ends_with(&format!("\n\n{NOT_RUNNING}")),
+            "{name}: {text}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1744,7 +1841,8 @@ async fn check_says_pass_or_fail_with_a_line_per_rule() {
 
     assert_eq!(
         failed["content"][0]["text"],
-        "FAIL  GET /: 2 of 4 rules broken
+        format!(
+            "FAIL  GET /: 2 of 4 rules broken
 
 01M4GPC1BHG83SW8X460V23TM0  GET / → 200 · 28 ms · 151 SQL (3 ms) · view blog.views.post_list
   ok   no errors
@@ -1754,7 +1852,10 @@ async fn check_says_pass_or_fail_with_a_line_per_rule() {
   FAIL sql 151 > 10 (rules)
   ok   time 28 ms ≤ 100 ms (rules)
 
-rules: the ones given; no errors and no new issues unless set false"
+rules: the ones given; no errors and no new issues unless set false
+
+{NOT_RUNNING}"
+        )
     );
     assert_eq!(failed["isError"], false);
     assert_eq!(failed["structuredContent"]["verdict"], "FAIL");
@@ -1837,7 +1938,9 @@ rules: no errors, no new issues; budgets {} [budgets]; baseline {}",
   ok   time 6 ms (baseline 28 ms, -78%)
   ok   sql 2 (baseline 151, -99%)
 
-rules: no errors, no new issues; budgets {} [budgets]; baseline {}",
+rules: no errors, no new issues; budgets {} [budgets]; baseline {}
+
+{NOT_RUNNING}",
             file.display(),
             dir.join("baseline.json").display()
         )
@@ -2112,5 +2215,321 @@ was recorded."
             ),
             true
         )
+    );
+}
+
+/// A report's text as every run writes it: its folder's date, the store's place and the files' sizes named.
+fn named_report(text: &str, dir: &Path) -> String {
+    let date = regex::Regex::new(r"\d{4}-\d{2}-\d{2}-").unwrap();
+    let size = regex::Regex::new(r"\(\d+\.\d MB\)").unwrap();
+    let text = text.replace(&dir.display().to_string(), "<dir>");
+    size.replace_all(&date.replace_all(&text, "<date>-"), "(<size>)")
+        .into_owned()
+}
+
+/// A snapshot file's packed parts, unpacked: the snapshot, the stylesheet, the script.
+fn unpacked(file: &str) -> (Value, String, String) {
+    use std::io::Read;
+    let start = file.find("id=\"tracepanel-snapshot\">").unwrap() + 25;
+    let end = start + file[start..].find("</script>").unwrap();
+    let parts: Value = serde_json::from_str(&file[start..end]).unwrap();
+    let unpack = |key: &str| {
+        let bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            parts[key].as_str().unwrap(),
+        )
+        .unwrap();
+        let mut out = String::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .read_to_string(&mut out)
+            .unwrap();
+        out
+    };
+    (
+        serde_json::from_str(&unpack("data")).unwrap(),
+        unpack("css"),
+        unpack("js"),
+    )
+}
+
+#[tokio::test]
+async fn report_after_an_n_plus_one_fixed() {
+    let dir = store(
+        "report",
+        &[
+            example("python-django-n-plus-one.json"),
+            fixed_root("01M4GPC1ESW50X1ZHJJ3ZNP7V3"),
+        ],
+    );
+    std::fs::write(dir.join("console.addr"), "http://127.0.0.1:8765/\n").unwrap();
+    let server =
+        Server::new(dir.clone(), false).with_snapshot_file(tracepanel_server::snapshot_file);
+
+    let result = tool_result(
+        &server,
+        "report",
+        json!({"before": N_PLUS_ONE, "after": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "title": "Fix N+1 in the post list"}),
+    )
+    .await;
+    let text = result["content"][0]["text"].as_str().unwrap();
+
+    // The one folder made: `<date>-<slug>`.
+    let folder = std::fs::read_dir(dir.join("reports"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>()
+        .pop()
+        .unwrap();
+
+    assert_eq!(
+        named_report(text, &dir),
+        "## Fix N+1 in the post list
+
+GET /: 151 → 2 SQL, 28 ms → 6 ms, 3 N+1 fixed
+
+| | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Time | 28 ms | 6 ms | -78% |
+| SQL queries | 151 | 2 | -99% |
+| SQL time | 3 ms | 0.4 ms | |
+| Status | 200 | 200 | |
+| Issues | 3 | 0 | 3 fixed |
+
+### Issues
+
+Fixed:
+
+- N+1: 50 similar queries · SELECT auth_user — `blog/views.py:28`
+- N+1: 50 similar queries · SELECT blog_category — `blog/views.py:28`
+- N+1: 50 similar queries · SELECT blog_tag — `blog/views.py:28`
+
+### Statements that changed (6)
+
+| Before | After | Statement |
+| ---: | ---: | --- |
+| ×50 | ×0 | `SELECT \"auth_user\".\"id\", \"auth_user\".\"password\", \"auth_user\".\"last_login\", \"auth_user\".\"is…` |
+| ×50 | ×0 | `SELECT \"blog_category\".\"id\", \"blog_category\".\"name\" FROM \"blog_category\" WHERE \"blog_categ…` |
+| ×50 | ×0 | `SELECT \"blog_tag\".\"id\", \"blog_tag\".\"name\" FROM \"blog_tag\" INNER JOIN \"blog_post_tags\" ON (…` |
+| ×1 | ×0 | `SELECT \"blog_post\".\"id\", \"blog_post\".\"author_id\", \"blog_post\".\"category_id\", \"blog_post\".\"…` |
+| ×0 | ×1 | `SELECT \"blog_post\".\"id\", \"blog_post\".\"author_id\", \"blog_post\".\"category_id\", \"blog_post\".\"…` |
+| ×0 | ×1 | `SELECT (\"blog_post_tags\".\"post_id\") AS \"_prefetch_related_val_post_id\", \"blog_tag\".\"id\", \"…` |
+
+### Traces
+
+- Before: `01M4GPC1BHG83SW8X460V23TM0` GET / → 200 · 28 ms · 151 SQL (3 ms) · view blog.views.post_list — [in the console](http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=issues)
+- After: `01M4GPC1ESW50X1ZHJJ3ZNP7V3` GET / → 200 · 6 ms · 2 SQL (0.4 ms) · view blog.views.post_list_fixed — [in the console](http://127.0.0.1:8765/#/t/01M4GPC1ESW50X1ZHJJ3ZNP7V3?tab=tree)
+
+### Snapshots
+
+Each trace as one HTML file: the console with the trace inside, which opens in any browser with no network. Attach them to the PR.
+
+- After: `<dir>/reports/<date>-fix-n-plus-1-in-the-post-list/fix-n-plus-1-in-the-post-list-after.html` (<size>)
+- Before: `<dir>/reports/<date>-fix-n-plus-1-in-the-post-list/fix-n-plus-1-in-the-post-list-before.html` (<size>)
+
+Without values: no SQL parameters, local variables, email bodies or log fields (the MCP server runs without --values).
+
+---
+Show this to the user. Also in `<dir>/reports/<date>-fix-n-plus-1-in-the-post-list/report.md`."
+    );
+
+    let structured = &result["structuredContent"];
+    assert_eq!(
+        (
+            &structured["summary"],
+            &structured["before"],
+            &structured["after"]
+        ),
+        (
+            &json!("GET /: 151 → 2 SQL, 28 ms → 6 ms, 3 N+1 fixed"),
+            &json!({
+                "id": N_PLUS_ONE, "duration_us": 27637, "sql": 151, "status": "ok", "http_status": 200, "issues": 3,
+                "link": "http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=issues",
+            }),
+            &json!({
+                "id": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "duration_us": 6032, "sql": 2, "status": "ok",
+                "http_status": 200, "issues": 0,
+                "link": "http://127.0.0.1:8765/#/t/01M4GPC1ESW50X1ZHJJ3ZNP7V3?tab=tree",
+            }),
+        )
+    );
+    assert_eq!(
+        structured["issues"]["fixed"][0],
+        json!({
+            "fingerprint": "3e55c87ed325564b", "kind": "n+1", "title": "N+1: 50 similar queries · SELECT auth_user",
+            "culprit": "blog/post_list.html (rendered from blog/views.py:28 in post_list)",
+            "file": "blog/views.py", "line": 28,
+        })
+    );
+    let after = folder.join("fix-n-plus-1-in-the-post-list-after.html");
+    assert_eq!(
+        structured["files"],
+        json!({
+            "folder": folder.display().to_string(),
+            "report": folder.join("report.md").display().to_string(),
+            "before": folder.join("fix-n-plus-1-in-the-post-list-before.html").display().to_string(),
+            "after": after.display().to_string(),
+        })
+    );
+
+    // report.md is the Markdown; the snapshot is the console's Share file of the trace, without values.
+    assert_eq!(
+        std::fs::read_to_string(folder.join("report.md")).unwrap(),
+        format!("{}\n", structured["markdown"].as_str().unwrap())
+    );
+    let file = std::fs::read_to_string(&after).unwrap();
+    let (snapshot, css, _) = unpacked(&file);
+    assert!(file.contains("<title>GET / · Tracepanel snapshot</title>"));
+    assert_eq!(
+        (
+            &snapshot["root"],
+            &snapshot["values"],
+            snapshot["traces"].as_object().unwrap().len()
+        ),
+        (&json!("01M4GPC1ESW50X1ZHJJ3ZNP7V3"), &json!(false), 1)
+    );
+    // Self-contained: nothing it loads comes from elsewhere.
+    for loaded in ["src=\"", "href=\"", "url("] {
+        for (at, _) in file.match_indices(loaded).chain(css.match_indices(loaded)) {
+            let rest = if file[at..].starts_with(loaded) {
+                &file[at..]
+            } else {
+                &css[at..]
+            };
+            assert!(rest[loaded.len()..].starts_with("data:"), "{}", &rest[..60]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn report_with_a_new_issue_and_no_console() {
+    let dir = store(
+        "report-new",
+        &[
+            example("python-django-n-plus-one.json"),
+            fixed_root("01M4GPC1ESW50X1ZHJJ3ZNP7V4"),
+        ],
+    );
+    let server =
+        Server::new(dir.clone(), true).with_snapshot_file(tracepanel_server::snapshot_file);
+
+    let result = tool_result(
+        &server,
+        "report",
+        json!({"before": "01M4GPC1ESW50X1ZHJJ3ZNP7V4", "after": N_PLUS_ONE}),
+    )
+    .await;
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let markdown = &text[..text.find("### Statements").unwrap()];
+    let ending = &text[text.find("### Traces").unwrap()..];
+
+    assert_eq!(
+        markdown,
+        "## GET /
+
+GET /: 2 → 151 SQL, 6 ms → 28 ms, 3 N+1 new
+
+| | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Time | 6 ms | 28 ms | +358% |
+| SQL queries | 2 | 151 | +7450% |
+| SQL time | 0.4 ms | 3 ms | |
+| Status | 200 | 200 | |
+| Issues | 0 | 3 | 3 new |
+
+### Issues
+
+New:
+
+- N+1: 50 similar queries · SELECT auth_user — `blog/views.py:28`
+- N+1: 50 similar queries · SELECT blog_category — `blog/views.py:28`
+- N+1: 50 similar queries · SELECT blog_tag — `blog/views.py:28`
+
+"
+    );
+    assert_eq!(
+        named_report(ending, &dir),
+        format!(
+            "### Traces
+
+- Before: `01M4GPC1ESW50X1ZHJJ3ZNP7V4` GET / → 200 · 6 ms · 2 SQL (0.4 ms) · view blog.views.post_list_fixed
+- After: `01M4GPC1BHG83SW8X460V23TM0` GET / → 200 · 28 ms · 151 SQL (3 ms) · view blog.views.post_list
+
+{NOT_RUNNING}
+
+### Snapshots
+
+Each trace as one HTML file: the console with the trace inside, which opens in any browser with no network. Attach them to the PR.
+
+- After: `<dir>/reports/<date>-get/get-after.html` (<size>)
+- Before: `<dir>/reports/<date>-get/get-before.html` (<size>)
+
+With values (the MCP server runs with --values): SQL parameters, local variables, email bodies and log fields are in the files.
+
+---
+Show this to the user. Also in `<dir>/reports/<date>-get/report.md`."
+        )
+    );
+    assert_eq!(
+        (
+            &result["structuredContent"]["summary"],
+            &result["structuredContent"]["after"]["link"],
+            result["structuredContent"]["issues"]["new"]
+                .as_array()
+                .unwrap()
+                .len(),
+        ),
+        (
+            &json!("GET /: 2 → 151 SQL, 6 ms → 28 ms, 3 N+1 new"),
+            &Value::Null,
+            3
+        )
+    );
+    let after = result["structuredContent"]["files"]["after"]
+        .as_str()
+        .unwrap();
+    let (snapshot, _, _) = unpacked(&std::fs::read_to_string(after).unwrap());
+    assert_eq!(
+        snapshot["values"], true,
+        "with --values, as Share's Include values"
+    );
+
+    // A second report of the same: a folder of its own.
+    let again = tool_result(
+        &server,
+        "report",
+        json!({"before": "01M4GPC1ESW50X1ZHJJ3ZNP7V4", "after": N_PLUS_ONE}),
+    )
+    .await;
+    let folder = again["structuredContent"]["files"]["folder"]
+        .as_str()
+        .unwrap();
+    assert!(folder.ends_with("-get-2"), "{folder}");
+}
+
+#[tokio::test]
+async fn report_says_when_it_writes_no_snapshot() {
+    let server = Server::new(store("report-bare", &examples()), false);
+
+    let (text, error) = tool(
+        &server,
+        "report",
+        json!({"before": N_PLUS_ONE, "after": FIXED}),
+    )
+    .await;
+
+    assert!(!error);
+    assert!(
+        text.starts_with("## GET / → GET /fixed/\n\nGET / → GET /fixed/: 151 → 2 SQL, 28 ms → 6 ms, 3 N+1 fixed\n"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(
+            "### Snapshots\n\nNo snapshot files: this build of the MCP server writes no snapshot files."
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        tool(&server, "report", json!({"before": N_PLUS_ONE})).await,
+        ("after is required".to_owned(), true)
     );
 }

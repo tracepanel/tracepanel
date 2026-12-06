@@ -12,9 +12,14 @@
   `tracepanel.toml` and the baseline `baseline_save` keeps.
 - `tracepanel-agent check` for CI: exits 1 on FAIL, `--format github`
   annotates. `check`, `compare_traces` and `find_traces` return JSON too.
+- MCP: `report` writes a change's before and after as Markdown for the PR,
+  with both traces as snapshot files in `.tracepanel/reports/`. Answers end
+  with a console link to the exact trace, tab and row.
 
 ### Changed
 
+- Share gets its file from the agent, which makes it for `report` too. A
+  snapshot with values shows the query plans it carries.
 - The agent is no longer published to Maven Central: the Java SDK downloads
   it from npm, as the other SDKs do. Versions already there stay.
 
