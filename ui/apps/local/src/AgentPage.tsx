@@ -323,7 +323,10 @@ function Args({ call }: { call: AgentCall }) {
   const named = new Set(call.traces);
   const shown = Object.entries(call.args).filter(
     ([key, value]) =>
-      !(call.tool === "annotate" && key === "text") && !(TRACE_ARGS.has(key) && named.has(String(value))),
+      // The note and the report's title show below as they are.
+      !(call.tool === "annotate" && key === "text") &&
+      !(call.tool === "report" && key === "title") &&
+      !(TRACE_ARGS.has(key) && named.has(String(value))),
   );
   if (!shown.length) return null;
   return (

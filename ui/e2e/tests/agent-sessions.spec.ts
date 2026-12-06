@@ -32,8 +32,10 @@ function example(name: string, id: string, path: string, start: number): Doc {
   const doc = JSON.parse(readFileSync(new URL(`../../../schema/examples/${name}`, import.meta.url), "utf8")) as Doc;
   const moved = shift(doc, start - Number(doc["start"])) as Doc;
   const attrs = moved["attrs"] as Doc;
+  // Without its log records: the Logs page's tests count the seed's.
   return {
     ...moved,
+    logs: [],
     id,
     name: `GET ${path}`,
     attrs: { ...attrs, "http.path": path, "http.route": path },
