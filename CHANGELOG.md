@@ -21,6 +21,9 @@
 - MCP Apps, off by default (`mcp --apps`): `get_trace`, `compare_traces` and
   `report` show the trace in chat apps that render them, such as Claude and
   ChatGPT. Other clients get the same text.
+- MCP over Streamable HTTP at `/mcp` on the console's port, this machine
+  only (`TRACEPANEL_MCP_REMOTE=1` and a token for others). `mcp install
+  --http` writes the URL; `?values=1` and `?apps=1` go in it.
 
 ### Changed
 

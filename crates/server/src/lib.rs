@@ -150,16 +150,24 @@ async fn touch(
     next.run(request).await
 }
 
+/// Serves the console on `listener`: its API and UI, with `sink` a page's browser traces, and with `mcp` the MCP server
+/// (`/mcp`), which a call in use keeps the agent running for too. Each request knows its client's address
+/// (`ConnectInfo`): `/mcp` answers other machines only when told to.
 pub async fn serve_on(
     listener: tokio::net::TcpListener,
     reader: Reader,
     activity: Activity,
     sink: Option<Sink>,
+    mcp: Option<Router>,
 ) -> std::io::Result<()> {
-    let app = match sink {
-        Some(sink) => router(reader, activity).merge(ingest(sink)),
-        None => router(reader, activity),
-    };
+    let mut app = router(reader, activity.clone());
+    if let Some(sink) = sink {
+        app = app.merge(ingest(sink));
+    }
+    if let Some(mcp) = mcp {
+        app = app.merge(mcp.layer(axum::middleware::from_fn_with_state(activity, touch)));
+    }
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     axum::serve(listener, app).await
 }
 

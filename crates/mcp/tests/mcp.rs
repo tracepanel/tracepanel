@@ -113,12 +113,28 @@ impl Client {
 
 /// The server's replies to `messages`: a request waits for its reply, a notification for none.
 async fn exchange(server: &Server, messages: &[Value]) -> Vec<Value> {
+    exchange_lines(server, messages)
+        .await
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// The replies to `messages` as the server wrote them, a line each.
+async fn exchange_lines(server: &Server, messages: &[Value]) -> Vec<String> {
     let mut client = Client::start(server.clone());
     let mut replies = Vec::new();
     for message in messages {
         client.send(&message.to_string()).await;
         if message.get("id").is_some() {
-            replies.push(client.reply().await);
+            replies.push(
+                client
+                    .output
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("the server hung up"),
+            );
         }
     }
     replies
@@ -2849,4 +2865,379 @@ async fn the_viewer_and_the_snapshots_it_asks_for() {
         replies[6]["result"],
         json!({"content": [{"type": "text", "text": "trace 01M4GPC1BHG83SW8X460V23TM9 is not stored"}], "isError": true})
     );
+}
+
+/// `/mcp` served as the console serves it, on a free port of this machine: its URL.
+async fn over_http(server: &Server, token: Option<&str>) -> String {
+    let router = tracepanel_mcp::http::router(server.clone(), token.map(str::to_owned));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{addr}/mcp")
+}
+
+/// What came back over HTTP: the status, the headers and the body.
+struct Answer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Answer {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The JSON-RPC messages in an SSE stream's `data:` lines, or the JSON body, as the server wrote them.
+    fn messages(&self) -> Vec<String> {
+        if self.header("content-type") == Some("application/json") {
+            return vec![self.body.clone()];
+        }
+        self.body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| data.starts_with('{'))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// A POST of `message` to `url` with `headers`, as a Streamable HTTP client sends it.
+async fn post(url: &str, message: &Value, headers: &[(&str, &str)]) -> Answer {
+    let (url, body) = (url.to_owned(), message.to_string());
+    let mut sent: Vec<(String, String)> = vec![
+        ("content-type".into(), "application/json".into()),
+        (
+            "accept".into(),
+            "application/json, text/event-stream".into(),
+        ),
+    ];
+    sent.extend(
+        headers
+            .iter()
+            .map(|(name, value)| ((*name).into(), (*value).into())),
+    );
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .build()
+            .into();
+        let mut request = ureq::http::Request::builder().method("POST").uri(&url);
+        for (name, value) in &sent {
+            request = request.header(name, value);
+        }
+        let mut response = agent.run(request.body(body).unwrap()).unwrap();
+        Answer {
+            status: response.status().as_u16(),
+            headers: response
+                .headers()
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
+                .collect(),
+            body: response.body_mut().read_to_string().unwrap(),
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// The headers a client of the stateless era sends with `message`.
+fn modern_headers(message: &Value) -> Vec<(&'static str, String)> {
+    let method = message["method"].as_str().unwrap().to_owned();
+    let mut headers = vec![
+        ("mcp-protocol-version", "2026-07-28".to_owned()),
+        ("mcp-method", method.clone()),
+    ];
+    if method == "tools/call" {
+        headers.push((
+            "mcp-name",
+            message["params"]["name"].as_str().unwrap().to_owned(),
+        ));
+    }
+    headers
+}
+
+/// The reply to one stateless request over HTTP, as the server wrote it.
+async fn modern_over_http(url: &str, message: &Value) -> String {
+    let headers = modern_headers(message);
+    let headers: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    let answer = post(url, message, &headers).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let mut messages = answer.messages();
+    assert_eq!(messages.len(), 1, "{}", answer.body);
+    messages.remove(0)
+}
+
+/// The same calls of both eras over stdio and over HTTP: the same replies, to the byte.
+#[tokio::test]
+async fn over_http_the_same_answers_as_over_stdio() {
+    let dir = store("http-same", &examples());
+    // Links to a console, as when the agent serves one: the same in both.
+    std::fs::write(dir.join("console.addr"), "http://127.0.0.1:8765/\n").unwrap();
+    let call = |id, name: &str, arguments: Value| {
+        modern(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+    };
+    let requests = [
+        modern(1, "server/discover", json!({})),
+        modern(2, "tools/list", json!({})),
+        call(3, "find_traces", json!({})),
+        call(4, "get_trace", json!({"id": N_PLUS_ONE, "focus": "sql"})),
+        call(
+            5,
+            "compare_traces",
+            json!({"before": N_PLUS_ONE, "after": FIXED}),
+        ),
+        call(6, "list_issues", json!({})),
+        call(7, "check", json!({"trace": ERROR})),
+        call(8, "get_trace", json!({"id": "nope"})),
+        call(9, "drop_tables", json!({})),
+    ];
+
+    let mut sql = Vec::new();
+    for values in [false, true] {
+        let server =
+            Server::new(dir.clone(), values).with_snapshot_file(tracepanel_server::snapshot_file);
+        let url = over_http(
+            &Server::new(dir.clone(), false).with_snapshot_file(tracepanel_server::snapshot_file),
+            None,
+        )
+        .await;
+        let url = if values {
+            format!("{url}?values=1")
+        } else {
+            url
+        };
+        for request in &requests {
+            let stdio = exchange_lines(&server, std::slice::from_ref(request))
+                .await
+                .remove(0);
+            let http = modern_over_http(&url, request).await;
+            assert_eq!(
+                named_ago(&http),
+                named_ago(&stdio),
+                "{request} values={values}"
+            );
+            if request["id"] == 4 {
+                sql.push(http);
+            }
+        }
+    }
+    assert_ne!(sql[0], sql[1], "?values=1 shows the SQL parameters");
+
+    // The earlier era: initialize, a session, then its requests.
+    let server = Server::new(dir.clone(), false);
+    let url = over_http(&server, None).await;
+    let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "claude-code", "version": "2.1"},
+    }});
+    let later = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "get_trace", "arguments": {"id": N_PLUS_ONE},
+        }}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+    ];
+    let mut messages = vec![
+        initialize.clone(),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    ];
+    messages.extend(later.iter().cloned());
+    let stdio = exchange_lines(&server, &messages).await;
+
+    let opened = post(&url, &initialize, &[]).await;
+    assert_eq!(opened.status, 200, "{}", opened.body);
+    let session = opened
+        .header("mcp-session-id")
+        .expect("a session")
+        .to_owned();
+    let with_session = [
+        ("mcp-session-id", session.as_str()),
+        ("mcp-protocol-version", "2025-06-18"),
+    ];
+    let mut http = opened.messages();
+    let initialized = post(&url, &messages[1], &with_session).await;
+    assert_eq!(initialized.status, 202, "{}", initialized.body);
+    for request in &later {
+        http.extend(post(&url, request, &with_session).await.messages());
+    }
+    assert_eq!(http.len(), 4);
+    for (http, stdio) in http.iter().zip(&stdio) {
+        assert_eq!(named_ago(http), named_ago(stdio));
+    }
+    let tools: Value = serde_json::from_str(&http[1]).unwrap();
+    assert_eq!(names(&tools["result"]["tools"]), TOOLS);
+    let request_write = &tools["result"]["tools"].as_array().unwrap()[11];
+    assert_eq!(
+        (
+            &request_write["name"],
+            &request_write["annotations"]["destructiveHint"]
+        ),
+        (&json!("request_write"), &json!(true))
+    );
+}
+
+#[tokio::test]
+async fn over_http_apps_when_the_url_asks() {
+    let dir = store("http-apps", &examples());
+    let url = over_http(&with_apps(Server::new(dir.clone(), false)), None).await;
+    let list = modern_from(1, "tools/list", json!({}), renders_apps());
+
+    let plain = modern_over_http(&url, &list).await;
+    let apps = modern_over_http(&format!("{url}?apps=1"), &list).await;
+
+    let stdio_plain = exchange_lines(
+        &Server::new(dir.clone(), false),
+        std::slice::from_ref(&list),
+    )
+    .await;
+    let stdio_apps = exchange_lines(
+        &with_apps(Server::new(dir, false)),
+        std::slice::from_ref(&list),
+    )
+    .await;
+    assert_eq!(plain, stdio_plain[0]);
+    assert_eq!(apps, stdio_apps[0]);
+    assert_ne!(plain, apps);
+}
+
+#[tokio::test]
+async fn over_http_other_sites_and_hosts_are_refused() {
+    let url = over_http(&Server::new(store("http-origin", &[]), false), None).await;
+    let list = modern(1, "tools/list", json!({}));
+    let headers = modern_headers(&list);
+    let mut headers: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+
+    headers.push(("origin", "https://evil.example"));
+    let page = post(&url, &list, &headers).await;
+    assert_eq!(
+        (page.status, page.body.as_str()),
+        (
+            403,
+            "Forbidden: /mcp takes no calls from other sites' pages (Origin)"
+        )
+    );
+
+    // A local page, as the MCP Inspector's.
+    headers.pop();
+    headers.push(("origin", "http://localhost:6274"));
+    assert_eq!(post(&url, &list, &headers).await.status, 200);
+
+    // DNS rebinding: a site's name pointed at this machine.
+    headers.pop();
+    headers.push(("host", "evil.example"));
+    let rebound = post(&url, &list, &headers).await;
+    assert_eq!(
+        (rebound.status, rebound.body.as_str()),
+        (
+            403,
+            "Forbidden: /mcp answers a Host of localhost, 127.0.0.1 or [::1]"
+        )
+    );
+
+    headers.pop();
+    let unknown = post(&format!("{url}?value=1"), &list, &headers).await;
+    assert_eq!(
+        (unknown.status, unknown.body.as_str()),
+        (400, "unknown option value: /mcp takes values and apps")
+    );
+}
+
+/// A call from another machine (10.0.0.5), with `authorization` if any.
+async fn from_elsewhere(
+    server: &Server,
+    token: Option<&str>,
+    authorization: Option<&str>,
+) -> (u16, Option<String>, String) {
+    use tower::ServiceExt;
+    let router = tracepanel_mcp::http::router(server.clone(), token.map(str::to_owned));
+    let list = modern(1, "tools/list", json!({}));
+    let mut request = axum::http::Request::post("/mcp")
+        .header("host", "dev.example:8765")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    for (name, value) in modern_headers(&list) {
+        request = request.header(name, value);
+    }
+    if let Some(authorization) = authorization {
+        request = request.header("authorization", authorization);
+    }
+    let mut request = request
+        .body(axum::body::Body::from(list.to_string()))
+        .unwrap();
+    let peer: std::net::SocketAddr = "10.0.0.5:50000".parse().unwrap();
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(peer));
+    let response = router.oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let challenge = response
+        .headers()
+        .get("www-authenticate")
+        .map(|value| value.to_str().unwrap().to_owned());
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, challenge, String::from_utf8(body.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn over_http_other_machines_only_with_the_opt_in_and_its_token() {
+    let server = Server::new(store("http-remote", &[]), false);
+
+    assert_eq!(
+        from_elsewhere(&server, None, None).await,
+        (
+            403,
+            None,
+            "Forbidden: /mcp answers this machine only; TRACEPANEL_MCP_REMOTE=1 on the agent opens it to others, \
+             with a token"
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        from_elsewhere(&server, None, Some("Bearer guess")).await.0,
+        401
+    );
+
+    let token = Some("0123456789abcdef0123456789abcdef");
+    assert_eq!(
+        from_elsewhere(&server, token, None).await,
+        (
+            401,
+            Some("Bearer".to_owned()),
+            "Unauthorized: from another machine, /mcp takes the token in the store's mcp.token \
+             (Authorization: Bearer)"
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        from_elsewhere(&server, token, Some("Bearer guess")).await.0,
+        401
+    );
+
+    let (status, _, body) = from_elsewhere(
+        &server,
+        token,
+        Some("Bearer 0123456789abcdef0123456789abcdef"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"find_traces\""), "{body}");
 }
