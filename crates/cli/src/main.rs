@@ -33,8 +33,9 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 const USAGE: &str = "usage: tracepanel-agent [--dir DIR] [--listen unix|tcp:HOST:PORT] [--serve HOST:PORT] \
                      [--otlp HOST:PORT|off] [--idle-exit SECONDS] [--record DIR] [--llm-prices FILE]
-       tracepanel-agent mcp [--dir DIR] [--values] [--app-url URL]
+       tracepanel-agent mcp [--dir DIR] [--values] [--app-url URL] [--apps]
        tracepanel-agent mcp install [--client NAMES] [--command CMD] [--force] [--no-instructions] [--dir DIR] [--values]
+                                    [--apps]
        tracepanel-agent mcp uninstall [--client NAMES] [--no-instructions]
        tracepanel-agent check [--dir DIR] [--query QUERY | --trace ID] [--budgets] [--format text|github]
        tracepanel-agent licenses
@@ -53,6 +54,8 @@ const USAGE: &str = "usage: tracepanel-agent [--dir DIR] [--listen unix|tcp:HOST
   --values     with mcp: show SQL parameters and local variables (secrets masked); off by default
   --app-url    with mcp: where the app listens, for the request tool, e.g. http://127.0.0.1:8000 (default:
                the Host of the newest request the app recorded); this machine only
+  --apps       with mcp: MCP Apps, the trace in the chat of clients that render them (Claude, ChatGPT, VS Code);
+               others get the same text. Off by default; also $TRACEPANEL_MCP_APPS=1
 
   mcp install  set the MCP server up in this project for coding agents: .mcp.json (Claude Code),
                .cursor/mcp.json, .vscode/mcp.json, .codex/config.toml; keeps their other servers and
@@ -123,6 +126,14 @@ const OTLP_DEFAULT: &str = "127.0.0.1:4318";
 /// port goes there.
 const OTLP_ENV: &str = "TRACEPANEL_OTLP";
 
+/// `TRACEPANEL_MCP_APPS=1`: MCP Apps on, as `mcp --apps`.
+const APPS_ENV: &str = "TRACEPANEL_MCP_APPS";
+
+/// Whether `TRACEPANEL_MCP_APPS` turns MCP Apps on: 1 or true.
+fn apps_from_env(value: Option<&str>) -> bool {
+    value.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
 /// Where OTLP/HTTP is served: `--otlp`, else `TRACEPANEL_OTLP`, else the default; none when the one that says is `off`.
 fn otlp_address(flag: Option<&str>, env: Option<&str>) -> Option<String> {
     let env = env.map(str::trim).filter(|env| !env.is_empty());
@@ -139,6 +150,8 @@ enum Command {
         dir: PathBuf,
         values: bool,
         app_url: Option<String>,
+        /// `--apps`: MCP Apps on.
+        apps: bool,
     },
     /// `check`: a verdict on the store's traces.
     Check {
@@ -176,7 +189,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
         record: None,
         llm_prices: None,
     };
-    let (mut mcp, mut values) = (false, false);
+    let (mut mcp, mut values, mut apps) = (false, false, false);
     let mut app_url = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -185,6 +198,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
             "--help" | "-h" => return Ok(Command::Help),
             "mcp" => mcp = true,
             "--values" => values = true,
+            "--apps" => apps = true,
             "--app-url" => {
                 app_url = Some(tracepanel_mcp::app_url(&value("an address")?)?);
             }
@@ -225,13 +239,17 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
             || options.record.is_some()
             || options.llm_prices.is_some();
         if agent {
-            return Err("mcp takes only --dir, --values and --app-url".into());
+            return Err("mcp takes only --dir, --values, --app-url and --apps".into());
         }
         return Ok(Command::Mcp {
             dir: options.dir,
             values,
             app_url,
+            apps,
         });
+    }
+    if apps {
+        return Err("--apps goes with mcp".into());
     }
     if values {
         return Err("--values goes with mcp".into());
@@ -326,6 +344,7 @@ fn parse_install(before: &[String], args: &[String]) -> Result<install::Options,
         instructions: true,
         dir: None,
         values: false,
+        apps: false,
     };
     let mut args = before.iter().chain(&args[1..]);
     while let Some(arg) = args.next() {
@@ -339,6 +358,7 @@ fn parse_install(before: &[String], args: &[String]) -> Result<install::Options,
             "--force" if !uninstall => options.force = true,
             "--dir" if !uninstall => options.dir = Some(PathBuf::from(value("a directory")?)),
             "--values" if !uninstall => options.values = true,
+            "--apps" if !uninstall => options.apps = true,
             _ => {
                 return Err(format!(
                     "mcp {} doesn't take {arg}",
@@ -347,8 +367,8 @@ fn parse_install(before: &[String], args: &[String]) -> Result<install::Options,
             }
         }
     }
-    if options.command.is_some() && (options.dir.is_some() || options.values) {
-        return Err("--dir and --values go into --command when it is given".into());
+    if options.command.is_some() && (options.dir.is_some() || options.values || options.apps) {
+        return Err("--dir, --values and --apps go into --command when it is given".into());
     }
     Ok(options)
 }
@@ -406,11 +426,18 @@ async fn main() -> ExitCode {
             dir,
             values,
             app_url,
+            apps,
         }) => {
             // stdout is the protocol's: nothing else is printed there.
-            let server = tracepanel_mcp::Server::new(dir, values)
+            let mut server = tracepanel_mcp::Server::new(dir, values)
                 .with_app_url(app_url)
                 .with_snapshot_file(tracepanel_server::snapshot_file);
+            if apps || apps_from_env(std::env::var(APPS_ENV).ok().as_deref()) {
+                server = server.with_apps(
+                    tracepanel_server::snapshot_data,
+                    tracepanel_server::viewer_page,
+                );
+            }
             match server.serve(tokio::io::stdin(), tokio::io::stdout()).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
@@ -1044,6 +1071,7 @@ mod tests {
             Ok(Command::Mcp {
                 dir: PathBuf::from(".tp"),
                 values: true,
+                apps: false,
                 app_url: None,
             })
         );
@@ -1052,14 +1080,28 @@ mod tests {
             Ok(Command::Mcp {
                 dir: PathBuf::from(".tracepanel"),
                 values: false,
+                apps: false,
                 app_url: None,
             })
         );
+        assert_eq!(
+            parse(args("mcp --apps")),
+            Ok(Command::Mcp {
+                dir: PathBuf::from(".tracepanel"),
+                values: false,
+                app_url: None,
+                apps: true,
+            })
+        );
+        assert_eq!(parse(args("--apps")), Err("--apps goes with mcp".into()));
+        assert!(apps_from_env(Some("1")) && apps_from_env(Some("true")));
+        assert!(!apps_from_env(None) && !apps_from_env(Some("0")) && !apps_from_env(Some("")));
         assert_eq!(
             parse(args("mcp --app-url http://localhost:8000/")),
             Ok(Command::Mcp {
                 dir: PathBuf::from(".tracepanel"),
                 values: false,
+                apps: false,
                 app_url: Some("http://localhost:8000".into()),
             })
         );
@@ -1170,6 +1212,7 @@ mod tests {
                 instructions: false,
                 dir: None,
                 values: false,
+                apps: false,
             }))
         );
         // --dir before mcp, as tracepanel's CLI puts it, goes into the command.
@@ -1183,6 +1226,7 @@ mod tests {
                 instructions: true,
                 dir: Some(PathBuf::from(".tp")),
                 values: true,
+                apps: false,
             }))
         );
         assert_eq!(
@@ -1200,6 +1244,7 @@ mod tests {
                 instructions: true,
                 dir: None,
                 values: false,
+                apps: false,
             }))
         );
 
@@ -1213,7 +1258,7 @@ mod tests {
         );
         assert_eq!(
             parse(args("mcp install --command tracepanel --values")),
-            Err("--dir and --values go into --command when it is given".into())
+            Err("--dir, --values and --apps go into --command when it is given".into())
         );
         assert_eq!(
             parse(args("mcp install --client")),
@@ -1308,7 +1353,7 @@ mod tests {
         );
         assert_eq!(
             parse(args("mcp --serve 127.0.0.1:0")),
-            Err("mcp takes only --dir, --values and --app-url".into())
+            Err("mcp takes only --dir, --values, --app-url and --apps".into())
         );
         assert_eq!(
             parse(args("--values")),

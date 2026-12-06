@@ -15,6 +15,9 @@
 - MCP: `report` writes a change's before and after as Markdown for the PR,
   with both traces as snapshot files in `.tracepanel/reports/`. Answers end
   with a console link to the exact trace, tab and row.
+- MCP Apps, off by default (`mcp --apps`): `get_trace`, `compare_traces` and
+  `report` show the trace in chat apps that render them, such as Claude and
+  ChatGPT. Other clients get the same text.
 
 ### Changed
 

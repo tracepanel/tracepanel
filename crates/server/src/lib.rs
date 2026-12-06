@@ -9,7 +9,7 @@ mod fresh;
 pub mod neighbors;
 mod snapshot_file;
 
-pub use snapshot_file::snapshot_file;
+pub use snapshot_file::{snapshot_data, snapshot_file, viewer_page};
 
 use axum::Extension;
 use axum::Router;

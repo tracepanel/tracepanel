@@ -238,8 +238,9 @@ const EMBEDDED = window.parent !== window;
 /** Go to a console address (`#/…`), as a link in the console would. */
 export function follow(target: string, replace = false): void {
   if (replace || EMBEDDED) {
-    // The entry's own state (its scroll, see scroll.ts) stays with it.
-    history.replaceState(history.state, "", target);
+    // The entry's own state (its scroll, see scroll.ts) stays with it. The address is the page's own, not one
+    // under the document's base: in an about:srcdoc frame (the MCP App) that is the host's.
+    history.replaceState(history.state, "", `${location.href.split("#")[0]}${target}`);
     window.dispatchEvent(new HashChangeEvent("hashchange"));
   } else {
     location.hash = target;

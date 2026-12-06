@@ -3,11 +3,16 @@ import { readSnapshot } from "@tracepanel/ui";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { McpViewer } from "./McpViewer";
+import { readMcpApp } from "./mcpApp";
 import { SnapshotApp } from "./SnapshotApp";
 import { defaultTheme, watchTheme } from "./theme";
 
+// The trace viewer in a chat (an MCP App): the host is its parent, and sets its theme.
+const mcpApp = readMcpApp();
+
 // Inside the widget the panel is the glass surface; the app itself stays transparent.
-if (window.parent !== window) {
+if (window.parent !== window && !mcpApp) {
   document.documentElement.dataset["embedded"] = "";
   // The widget says when it closes the panel and opens it again: out of sight, nothing in it moves (app.css).
   window.addEventListener("message", (event: MessageEvent<unknown>) => {
@@ -24,9 +29,18 @@ const snapshot = readSnapshot();
 
 // A snapshot is opened by someone else, anywhere: unless they chose one, the theme their OS has.
 if (snapshot) defaultTheme("system");
-watchTheme();
+if (!mcpApp) watchTheme();
 
 const container = document.getElementById("root");
 if (!container) throw new Error("tracepanel UI: missing #root");
 
-createRoot(container).render(<StrictMode>{snapshot ? <SnapshotApp snapshot={snapshot} /> : <App />}</StrictMode>);
+function Root() {
+  if (mcpApp) return <McpViewer />;
+  return snapshot ? <SnapshotApp snapshot={snapshot} /> : <App />;
+}
+
+createRoot(container).render(
+  <StrictMode>
+    <Root />
+  </StrictMode>,
+);
