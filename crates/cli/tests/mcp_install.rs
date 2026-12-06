@@ -43,7 +43,7 @@ fn no_client_files_sets_up_claude_code() {
     assert_eq!(
         out,
         format!(
-            "Command: {} mcp (tracepanel-agent isn't on PATH: the full path to this one)
+            "Command: {} mcp (no Python, JavaScript or Go project with Tracepanel here; tracepanel-agent isn't on PATH: the full path to this one)
 No coding agent's files here: setting up Claude Code. For others: tracepanel-agent mcp install --client cursor, vscode, codex or all
 .mcp.json: added for Claude Code
   \"mcpServers\": {{ \"tracepanel\": {{\"type\": \"stdio\", \"command\": {command}, \"args\": [\"mcp\"]}} }}
@@ -80,6 +80,64 @@ AGENTS.md: removed the instructions; nothing else was left, so the file too
 "
     );
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_project_gets_its_sdks_command() {
+    let dir = project("python");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::create_dir_all(dir.join("shop")).unwrap();
+    std::fs::write(
+        dir.join("pyproject.toml"),
+        "[project]\nname = \"shop\"\ndependencies = [\"django-tracepanel>=0.17\"]\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("uv.lock"), "").unwrap();
+    let shop = dir.join("shop");
+
+    let (code, out) = agent(
+        &shop,
+        &[
+            "mcp",
+            "install",
+            "--no-instructions",
+            "--dir",
+            ".tp",
+            "--values",
+            "--apps",
+        ],
+    );
+
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        "Command: uv run tracepanel mcp --dir .tp --values --apps (pyproject.toml, uv.lock: a Python project with uv)
+No coding agent's files here: setting up Claude Code. For others: tracepanel-agent mcp install --client cursor, vscode, codex or all
+.mcp.json: added for Claude Code
+  \"mcpServers\": { \"tracepanel\": {\"type\": \"stdio\", \"command\": \"uv\", \"args\": [\"run\", \"tracepanel\", \"mcp\", \"--dir\", \".tp\", \"--values\", \"--apps\"]} }
+Claude Code asks to approve the servers in .mcp.json the first time it starts here.
+"
+    );
+
+    // With a JavaScript project there too: Python's, and the other said.
+    std::fs::remove_file(shop.join(".mcp.json")).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        "{\"devDependencies\": {\"@tracepanel/js\": \"^0.17.0\"}}",
+    )
+    .unwrap();
+    std::fs::write(dir.join("pnpm-lock.yaml"), "").unwrap();
+
+    let (code, out) = agent(&dir, &["mcp", "install", "--no-instructions"]);
+
+    assert_eq!(code, 0);
+    assert!(out.starts_with(
+        "Command: uv run tracepanel mcp (pyproject.toml, uv.lock: a Python project with uv)
+Also a JavaScript project (package.json): --command \"pnpm exec tracepanel mcp\" writes its command
+"
+    ));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

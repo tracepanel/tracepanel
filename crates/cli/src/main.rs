@@ -11,6 +11,7 @@
 mod arm_eabi;
 mod install;
 mod jsonc;
+mod project;
 
 #[cfg(unix)]
 use sha1::{Digest, Sha1};
@@ -62,8 +63,10 @@ const USAGE: &str = "usage: tracepanel-agent [--dir DIR] [--listen unix|tcp:HOST
                says what it wrote. Adds when to use the tools to AGENTS.md (and CLAUDE.md, if there is one)
   --client     claude, cursor, vscode, codex or all, several with commas (default: those whose files
                the project has, else claude)
-  --command    what the configs run, e.g. \"uv run tracepanel mcp\" (default: tracepanel-agent mcp, or this
-               agent's full path when tracepanel-agent isn't on PATH)
+  --command    what the configs run, e.g. \"uv run tracepanel mcp\", with --dir, --values and --apps after
+               it (default: the project's SDK's, found from here up: uv run tracepanel mcp, npx
+               @tracepanel/js mcp, go run github.com/tracepanel/tracepanel-go/cmd/tracepanel mcp and the like;
+               else tracepanel-agent mcp, or this agent's full path when tracepanel-agent isn't on PATH)
   --force      replace a tracepanel server that runs something else
   --no-instructions  leave AGENTS.md and CLAUDE.md alone
   mcp uninstall      remove what mcp install added (default: from every client's config)
@@ -173,6 +176,12 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
         .windows(2)
         .position(|pair| pair[0] == "mcp" && (pair[1] == "install" || pair[1] == "uninstall"))
     {
+        if args[at + 2..]
+            .iter()
+            .any(|arg| arg == "--help" || arg == "-h")
+        {
+            return Ok(Command::Help);
+        }
         return parse_install(&args[..at], &args[at + 1..]).map(Command::McpInstall);
     }
     if args.first().is_some_and(|arg| arg == "check")
@@ -366,9 +375,6 @@ fn parse_install(before: &[String], args: &[String]) -> Result<install::Options,
                 ));
             }
         }
-    }
-    if options.command.is_some() && (options.dir.is_some() || options.values || options.apps) {
-        return Err("--dir, --values and --apps go into --command when it is given".into());
     }
     Ok(options)
 }
@@ -1256,10 +1262,7 @@ mod tests {
             parse(args("mcp install --serve 127.0.0.1:0")),
             Err("mcp install doesn't take --serve".into())
         );
-        assert_eq!(
-            parse(args("mcp install --command tracepanel --values")),
-            Err("--dir, --values and --apps go into --command when it is given".into())
-        );
+        assert_eq!(parse(args("mcp install --help")), Ok(Command::Help));
         assert_eq!(
             parse(args("mcp install --client")),
             Err("--client needs a client".into())
