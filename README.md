@@ -254,6 +254,23 @@ Python projects may keep them as `[tool.tracepanel.budgets]` in
 --budgets --format github`. It exits 1 when a rule is broken and annotates
 the lines the issues point at.
 
+Once a change passes, `report` writes what it did for the pull request or the
+chat, in Markdown:
+
+```text
+## Fix N+1 in the product list
+
+GET /api/catalog/products: 74 → 2 SQL, 17 ms → 8 ms, 3 N+1 fixed
+```
+
+A table of time, SQL, status and issues before and after follows, then the
+issues fixed or new with their file and line, the statements that changed,
+and links to both traces in the console. It also saves both traces as
+snapshot files in `.tracepanel/reports/`, the same single HTML file the
+console's Share makes, to attach to the pull request. Without `--values` the
+snapshots leave the values out, as Share does. Every answer ends with a link
+to the trace, tab and row it names in the console, when the console runs.
+
 ## Privacy
 
 Traces stay in `.tracepanel/` in your project. Add it to `.gitignore`. The

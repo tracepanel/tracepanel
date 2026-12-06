@@ -7,6 +7,9 @@ mod explain;
 mod explainable;
 mod fresh;
 pub mod neighbors;
+mod snapshot_file;
+
+pub use snapshot_file::snapshot_file;
 
 use axum::Extension;
 use axum::Router;

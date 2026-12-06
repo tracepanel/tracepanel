@@ -22,3 +22,8 @@ tokio = { workspace = true, features = ["rt"] }
 tokio.workspace = true
 regex.workspace = true
 tracepanel-protocol.workspace = true
+# report's snapshot files, as the binary writes them.
+tracepanel-server.workspace = true
+# To unpack a snapshot file's parts.
+base64 = "0.23"
+flate2 = "1.1"

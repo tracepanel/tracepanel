@@ -1,11 +1,13 @@
 //! The tools: what an AI coding agent asks of the store, each answered as compact text (`compact`), some with the
-//! same as JSON (`structuredContent`). They read the store; `request` and `request_write` call the app on this
-//! machine, `baseline_save` writes the baseline next to the store.
+//! same as JSON (`structuredContent`), each ending with a console link to what it names (`links`). They read the
+//! store; `request` and `request_write` call the app on this machine, `baseline_save` writes the baseline next to the
+//! store, `report` its files under it.
 
 use crate::Server;
 use crate::budgets::Limits;
 use crate::check;
 use crate::compact::{self, Focus, ago, fit, trace_line};
+use crate::links::{self, Console};
 use crate::profile::{self, Kind};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -205,6 +207,22 @@ pub(crate) fn list() -> Value {
             json!({"query": query("Which traces; empty for all.")}),
             vec![],
         ),
+        (
+            "report",
+            "Report a change",
+            "Once a change is verified: Markdown for the PR description or the chat, to show the user what it did \
+             at runtime. A heading and a summary line (`GET /api/products: 74 → 2 SQL, 22 ms → 6 ms, 3 N+1 \
+             fixed`), a before/after table (time, SQL, status, issues), the issues fixed, new and still there with \
+             where in the code, the statements that changed, the profiles when both have them, console links to \
+             both traces. Writes both traces as snapshot files (the console's Share: one HTML file each, opens in \
+             any browser offline) and report.md to .tracepanel/reports/<date>-<slug>/, to attach to the PR.",
+            json!({
+                "before": {"type": "string", "description": "The trace before the change."},
+                "after": {"type": "string", "description": "The trace after it."},
+                "title": {"type": "string", "description": "The heading, e.g. \"Fix N+1 in the product list\"; default: the endpoint."},
+            }),
+            vec!["before", "after"],
+        ),
     ];
     Value::Array(
         tools
@@ -236,6 +254,10 @@ fn annotations(name: &str) -> Value {
         }),
         "baseline_save" => json!({
             "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false,
+        }),
+        // Writes its files under .tracepanel/reports, a new folder each time.
+        "report" => json!({
+            "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false,
         }),
         _ => json!({"readOnlyHint": true, "openWorldHint": false}),
     }
@@ -341,6 +363,59 @@ fn output_schema(name: &str) -> Option<Value> {
             },
             "required": ["verdict", "endpoints"],
         }),
+        "report" => {
+            let side = json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"}, "duration_us": {"type": "integer"}, "sql": {"type": "integer"},
+                    "status": {"type": "string"}, "http_status": {"type": ["integer", "null"]},
+                    "issues": {"type": "integer"}, "link": {"type": ["string", "null"]},
+                },
+                "required": ["id", "duration_us", "sql", "status", "http_status", "issues", "link"],
+            });
+            let placed = json!({
+                "type": "object",
+                "properties": {
+                    "fingerprint": {"type": "string"}, "kind": {"type": "string"},
+                    "title": {"type": "string"}, "culprit": {"type": "string"},
+                    "file": {"type": ["string", "null"]}, "line": {"type": ["integer", "null"]},
+                },
+                "required": ["fingerprint", "kind", "title", "culprit", "file", "line"],
+            });
+            let path = json!({"type": ["string", "null"]});
+            json!({
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"}, "summary": {"type": "string"}, "endpoint": {"type": "string"},
+                    "before": side, "after": side,
+                    "issues": {
+                        "type": "object",
+                        "properties": {
+                            "fixed": {"type": "array", "items": placed},
+                            "new": {"type": "array", "items": placed},
+                            "still": {"type": "array", "items": placed},
+                        },
+                        "required": ["fixed", "new", "still"],
+                    },
+                    "statements": {"type": "array", "items": {
+                        "type": "object",
+                        "properties": {"statement": {"type": "string"}, "before": {"type": "integer"}, "after": {"type": "integer"}},
+                        "required": ["statement", "before", "after"],
+                    }},
+                    "files": {
+                        "type": "object",
+                        "properties": {"folder": path, "report": path, "before": path, "after": path},
+                        "required": ["folder", "report", "before", "after"],
+                    },
+                    "values": {"type": "boolean"},
+                    "markdown": {"type": "string"},
+                },
+                "required": [
+                    "title", "summary", "endpoint", "before", "after", "issues", "statements", "files", "values",
+                    "markdown",
+                ],
+            })
+        }
         _ => return None,
     })
 }
@@ -377,7 +452,7 @@ pub(crate) fn number(args: &Value, key: &str, default: i64, most: i64) -> i64 {
         .map_or(default, |value| value.clamp(1, most))
 }
 
-fn required(args: &Value, key: &str) -> Result<String, Refusal> {
+pub(crate) fn required(args: &Value, key: &str) -> Result<String, Refusal> {
     let value = string(args, key);
     if value.is_empty() {
         return Err(Refusal(format!("{key} is required")));
@@ -416,6 +491,7 @@ pub(crate) fn call(server: &Server, name: &str, args: &Value) -> Option<Result<A
         "request" => crate::request::request(server, args, false).map(Answer::from),
         "request_write" => crate::request::request(server, args, true).map(Answer::from),
         "check" => check_tool(server, args),
+        "report" => crate::report::report(server, args),
         "baseline_save" => check::save_baseline(&server.dir, &string(args, "query"))
             .map(Answer::from)
             .map_err(Refusal),
@@ -439,17 +515,84 @@ fn check_tool(server: &Server, args: &Value) -> Result<Answer, Refusal> {
         ..check::Request::default()
     };
     let mut report = check::check(&server.dir, &request).map_err(Refusal)?;
-    if let Some(console) = server.console_url()
-        && let Some(id) = report.structured["endpoints"][0]["traces"][0].as_str()
-    {
-        report
-            .text
-            .push_str(&format!("\nconsole: {console}#/t/{id}"));
-    }
+    report
+        .text
+        .push_str(&format!("\n\n{}", check_links(server, &report.structured)));
     Ok(Answer {
         text: report.text,
         structured: Some(report.structured),
     })
+}
+
+/// Where a check's endpoints are in the console: the newest trace of each that failed (each that passed, when none
+/// did), on the tab of what broke: its error, its new issues, else its call tree.
+fn check_links(server: &Server, structured: &Value) -> String {
+    let console = server.console();
+    if console.0.is_none() {
+        return links::NOT_RUNNING.to_owned();
+    }
+    let endpoints = structured["endpoints"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let failed = |endpoint: &&Value| endpoint["verdict"] == "FAIL";
+    let shown: Vec<&Value> = if endpoints.iter().any(|endpoint| failed(&endpoint)) {
+        endpoints.iter().filter(failed).collect()
+    } else {
+        endpoints.iter().collect()
+    };
+    let lines: Vec<(String, String)> = shown
+        .iter()
+        .take(5)
+        .filter_map(|endpoint| {
+            let broke = |rule: &str| {
+                endpoint["results"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|result| result["rule"] == rule && result["status"] == "fail")
+            };
+            let tab = if broke("no_errors") {
+                "error"
+            } else if broke("no_new_issues") {
+                "issues"
+            } else {
+                "tree"
+            };
+            let id = endpoint["traces"][0].as_str()?;
+            let link = console.trace(id, Some(tab), None)?;
+            Some((compact::text(endpoint, "endpoint").to_owned(), link))
+        })
+        .collect();
+    match lines.as_slice() {
+        [(_, link)] => format!("console: {link}"),
+        _ => {
+            let rows: Vec<String> = lines
+                .iter()
+                .map(|(endpoint, link)| format!("\n  {endpoint}: {link}"))
+                .collect();
+            format!("console:{}", rows.concat())
+        }
+    }
+}
+
+/// Where a trace is in the console, on `tab`; on its issues' tab, each issue's row of the call tree too.
+pub(crate) fn trace_links(server: &Server, doc: &Value, tab: &str) -> String {
+    let console = server.console();
+    let id = compact::text(doc, "id");
+    let Some(link) = console.trace(id, Some(tab), None) else {
+        return links::NOT_RUNNING.to_owned();
+    };
+    let mut out = format!("console: {link}");
+    if tab == "issues" || tab == "error" {
+        for issue in doc["issues"].as_array().into_iter().flatten().take(5) {
+            if let Some(row) = links::issue_span(issue)
+                .and_then(|span| console.trace(id, Some("tree"), Some(span)))
+            {
+                out.push_str(&format!("\n  {}: {row}", compact::text(issue, "title")));
+            }
+        }
+    }
+    out
 }
 
 fn store_ready(server: &Server) -> Result<(), Refusal> {
@@ -483,6 +626,10 @@ fn find_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
             .map(|row| trace_line(row, now, &|id| document(server, id).ok()))
             .collect(),
         "No traces match.",
+    );
+    let text = format!(
+        "{text}\n\n{}",
+        Console::line(server.console().list("traces", &query))
     );
     let traces: Vec<Value> = page
         .items
@@ -535,12 +682,13 @@ fn shown(server: &Server, doc: &Value, focus: Focus) -> Result<String, Refusal> 
             answer.push_str(&format!("\n\n{section}"));
         }
     }
-    if let Some(console) = server.console_url() {
-        answer.push_str(&format!(
-            "\n\nconsole: {console}#/t/{}",
-            compact::text(doc, "id")
-        ));
-    }
+    let tab = match focus {
+        Focus::Issues => links::trace_tab(doc),
+        Focus::Tree => "tree",
+        Focus::Sql => "sql",
+        Focus::Logs => "logs",
+    };
+    answer.push_str(&format!("\n\n{}", trace_links(server, doc, tab)));
     Ok(answer)
 }
 
@@ -585,9 +733,10 @@ fn get_profile(server: &Server, args: &Value) -> Result<String, Refusal> {
     if let Some(chain) = chain {
         answer.push_str(&format!("\n\n{chain}"));
     }
-    if let Some(console) = server.console_url() {
-        answer.push_str(&format!("\n\nconsole: {console}#/t/{id}"));
-    }
+    answer.push_str(&format!(
+        "\n\n{}",
+        Console::line(server.console().profile(&id, kind == Kind::Memory))
+    ));
     Ok(answer)
 }
 
@@ -709,6 +858,18 @@ fn compare_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
             chains.join(", ")
         ));
     }
+    let console = server.console();
+    match (
+        console.trace(&old, Some(links::trace_tab(&before)), None),
+        console.trace(&new, Some(links::trace_tab(&after)), None),
+    ) {
+        (Some(before), Some(after)) => {
+            answer.push_str(&format!(
+                "\n\nconsole before: {before}\nconsole after:  {after}"
+            ));
+        }
+        _ => answer.push_str(&format!("\n\n{}", links::NOT_RUNNING)),
+    }
     Ok(Answer {
         text: answer,
         structured: Some(structured),
@@ -717,16 +878,20 @@ fn compare_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
 
 fn list_issues(server: &Server, args: &Value) -> Result<String, Refusal> {
     store_ready(server)?;
+    let query = string(args, "query");
     let rows = server
         .reader
-        .list_issues(&string(args, "query"), number(args, "limit", 20, 100))?;
+        .list_issues(&query, number(args, "limit", 20, 100))?;
     let now = search::now_us();
-    Ok(lines(
-        format!("issues ({}, most recent first):", rows.len()),
-        rows.iter()
-            .map(|row| compact::issue_lines(row, now))
-            .collect(),
-        "No issues.",
+    Ok(with_link(
+        lines(
+            format!("issues ({}, most recent first):", rows.len()),
+            rows.iter()
+                .map(|row| compact::issue_lines(row, now))
+                .collect(),
+            "No issues.",
+        ),
+        server.console().list("issues", &query),
     ))
 }
 
@@ -750,26 +915,35 @@ fn get_issue(server: &Server, args: &Value) -> Result<String, Refusal> {
             )
         })
         .collect();
-    Ok(format!(
-        "{}\nfirst seen {}\n\nlatest traces:\n{}",
-        compact::issue_lines(&detail, now),
-        ago(compact::int(&detail, "first_seen"), now),
-        traces.join("\n")
+    Ok(with_link(
+        format!(
+            "{}\nfirst seen {}\n\nlatest traces:\n{}",
+            compact::issue_lines(&detail, now),
+            ago(compact::int(&detail, "first_seen"), now),
+            traces.join("\n")
+        ),
+        server
+            .console()
+            .issue(&fingerprint, compact::text(&detail, "kind")),
     ))
 }
 
 fn list_endpoints(server: &Server, args: &Value) -> Result<String, Refusal> {
     store_ready(server)?;
+    let query = string(args, "query");
     let rows = server
         .reader
-        .list_endpoints(&string(args, "query"), number(args, "limit", 20, 100))?;
+        .list_endpoints(&query, number(args, "limit", 20, 100))?;
     let now = search::now_us();
-    Ok(lines(
-        format!("endpoints ({}, busiest first):", rows.len()),
-        rows.iter()
-            .map(|row| compact::endpoint_line(row, now))
-            .collect(),
-        "No endpoints.",
+    Ok(with_link(
+        lines(
+            format!("endpoints ({}, busiest first):", rows.len()),
+            rows.iter()
+                .map(|row| compact::endpoint_line(row, now))
+                .collect(),
+            "No endpoints.",
+        ),
+        server.console().list("endpoints", &query),
     ))
 }
 
@@ -778,13 +952,28 @@ fn list_calls(server: &Server, args: &Value) -> Result<String, Refusal> {
     if !string(args, "trace").is_empty() {
         return trace_calls(server, args);
     }
+    let query = string(args, "query");
     let rows = server
         .reader
-        .list_calls(&string(args, "query"), number(args, "limit", 20, 100))?;
-    Ok(lines(
-        format!("calls ({}, heaviest first):", rows.len()),
-        rows.iter().map(compact::call_lines).collect(),
-        "No calls.",
+        .list_calls(&query, number(args, "limit", 20, 100))?;
+    // A system's page lists its operations: the query's system:, else SQL's.
+    let system = query
+        .split_whitespace()
+        .find_map(|term| term.strip_prefix("system:"))
+        .unwrap_or("sql");
+    let rest: Vec<&str> = query
+        .split_whitespace()
+        .filter(|term| !term.starts_with("system:"))
+        .collect();
+    Ok(with_link(
+        lines(
+            format!("calls ({}, heaviest first):", rows.len()),
+            rows.iter().map(compact::call_lines).collect(),
+            "No calls.",
+        ),
+        server
+            .console()
+            .list(&format!("calls/{system}"), &rest.join(" ")),
     ))
 }
 
@@ -793,19 +982,33 @@ fn search_logs(server: &Server, args: &Value) -> Result<String, Refusal> {
     if !string(args, "trace").is_empty() {
         return trace_logs(server, args);
     }
-    let page =
-        server
-            .reader
-            .search_logs(&string(args, "query"), number(args, "limit", 50, 200), None)?;
+    let query = string(args, "query");
+    let page = server
+        .reader
+        .search_logs(&query, number(args, "limit", 50, 200), None)?;
     let now = search::now_us();
-    Ok(lines(
-        format!("logs ({}, newest first):", page.items.len()),
-        page.items
-            .iter()
-            .map(|row| compact::log_line(row, now))
-            .collect(),
-        "No log records match.",
+    Ok(with_link(
+        lines(
+            format!("logs ({}, newest first):", page.items.len()),
+            page.items
+                .iter()
+                .map(|row| compact::log_line(row, now))
+                .collect(),
+            "No log records match.",
+        ),
+        server.console().list("logs", &query),
     ))
+}
+
+/// An answer, then its console link (or how to start the console).
+fn with_link(answer: String, link: Option<String>) -> String {
+    format!("{answer}\n\n{}", Console::line(link))
+}
+
+/// The one span `span` names, if it names one (not several, not a chain trace's id): the row a link picks.
+fn one_span(args: &Value) -> Option<String> {
+    let span = string(args, "span");
+    (!span.is_empty() && !span.contains(',') && !links::is_trace_id(&span)).then_some(span)
 }
 
 fn flag(args: &Value, key: &str, default: bool) -> bool {
@@ -856,8 +1059,15 @@ fn trace_calls(server: &Server, args: &Value) -> Result<String, Refusal> {
         },
         compact::call_summary_line(&summary),
     );
+    let tab = match family.as_str() {
+        "sql" | "cache" | "http" => family.as_str(),
+        _ => "tree",
+    };
+    let link = server
+        .console()
+        .trace(&id, Some(tab), one_span(args).as_deref());
     if calls.is_empty() {
-        return Ok(head);
+        return Ok(with_link(head, link));
     }
     let rows: Vec<String> = summary["groups"]
         .as_array()
@@ -866,7 +1076,7 @@ fn trace_calls(server: &Server, args: &Value) -> Result<String, Refusal> {
         .take(number(args, "limit", 20, 100) as usize)
         .map(compact::scope_group_line)
         .collect();
-    Ok(format!("{head}\n{}", rows.join("\n")))
+    Ok(with_link(format!("{head}\n{}", rows.join("\n")), link))
 }
 
 /// A trace's records, its chain's with `chain`, under `span`: in time order, added up first.
@@ -892,8 +1102,11 @@ fn trace_logs(server: &Server, args: &Value) -> Result<String, Refusal> {
         compact::count(logs.len() as i64, "record", "records"),
         compact::count(chain.members.len() as i64, "trace", "traces"),
     );
+    let link = server
+        .console()
+        .trace(&id, Some("logs"), one_span(args).as_deref());
     if logs.is_empty() {
-        return Ok(format!("{head}\nNo log records."));
+        return Ok(with_link(format!("{head}\nNo log records."), link));
     }
     head.push_str(&format!("\n{}", compact::scope_counts(&summary)));
     if !summary["first_error"].is_null() {
@@ -915,7 +1128,10 @@ fn trace_logs(server: &Server, args: &Value) -> Result<String, Refusal> {
         .take(limit)
         .map(|log| compact::scope_log_line(log, start))
         .collect();
-    Ok(format!("{head}\n{}{more}", rows.join("\n")))
+    Ok(with_link(
+        format!("{head}\n{}{more}", rows.join("\n")),
+        link,
+    ))
 }
 
 /// The traces down a trace's chain of calls, when it has any: their apps, and their warnings and worse (the trace's

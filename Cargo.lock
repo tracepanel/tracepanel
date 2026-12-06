@@ -2128,6 +2128,8 @@ dependencies = [
 name = "tracepanel-mcp"
 version = "0.17.0"
 dependencies = [
+ "base64",
+ "flate2",
  "regex",
  "rmcp",
  "serde_json",
@@ -2135,6 +2137,7 @@ dependencies = [
  "toml_edit",
  "tracepanel-analysis",
  "tracepanel-protocol",
+ "tracepanel-server",
  "tracepanel-store-local",
  "ureq",
 ]
@@ -2180,6 +2183,7 @@ name = "tracepanel-server"
 version = "0.17.0"
 dependencies = [
  "axum",
+ "base64",
  "flate2",
  "jsonschema",
  "mime_guess",

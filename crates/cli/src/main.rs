@@ -408,7 +408,9 @@ async fn main() -> ExitCode {
             app_url,
         }) => {
             // stdout is the protocol's: nothing else is printed there.
-            let server = tracepanel_mcp::Server::new(dir, values).with_app_url(app_url);
+            let server = tracepanel_mcp::Server::new(dir, values)
+                .with_app_url(app_url)
+                .with_snapshot_file(tracepanel_server::snapshot_file);
             match server.serve(tokio::io::stdin(), tokio::io::stdout()).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {

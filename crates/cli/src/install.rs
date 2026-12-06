@@ -34,6 +34,10 @@ The loop:
 5. `request` again, then `check`: PASS or FAIL, a line per rule (the budgets
    in `tracepanel.toml`, the baseline, no errors, no new issues).
 6. `compare_traces` before and after: time, SQL, issues fixed or new.
+7. Once it passes, `report` with the traces before and after, and show its
+   Markdown to the user: what changed at runtime, where in the code, console
+   links, and snapshot files in `.tracepanel/reports/` to attach to the PR.
+   Put it in the PR description when you open one.
 
 Budgets go in `tracepanel.toml`, e.g. `[budgets.\"GET /api/*\"]` with
 `sql_max = 10` and `time_max_ms = 200`; CI runs `tracepanel-agent check`.
@@ -1136,7 +1140,7 @@ model = \"gpt-5-mini\"
     #[test]
     fn the_block_inserted_updated_and_removed() {
         let block = block();
-        assert_eq!(block.lines().count(), 27);
+        assert_eq!(block.lines().count(), 31);
 
         assert_eq!(
             block_install(None),

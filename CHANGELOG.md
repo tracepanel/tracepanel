@@ -12,6 +12,9 @@
   `tracepanel.toml` and the baseline `baseline_save` keeps.
 - `tracepanel-agent check` for CI: exits 1 on FAIL, `--format github`
   annotates. `check`, `compare_traces` and `find_traces` return JSON too.
+- MCP: `report` writes a change's before and after as Markdown for the PR,
+  with both traces as snapshot files in `.tracepanel/reports/`. Answers end
+  with a console link to the exact trace, tab and row.
 
 ### Changed
 

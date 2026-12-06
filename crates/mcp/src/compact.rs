@@ -436,7 +436,7 @@ fn spans(doc: &Value) -> &[Value] {
         .map_or(&[], Vec::as_slice)
 }
 
-fn sql_spans(doc: &Value) -> impl Iterator<Item = &Value> {
+pub(crate) fn sql_spans(doc: &Value) -> impl Iterator<Item = &Value> {
     spans(doc).iter().filter(|span| text(span, "kind") == "sql")
 }
 
@@ -454,7 +454,7 @@ fn span_name(span: &Value) -> Cow<'_, str> {
 }
 
 /// The statement a SQL span runs, without its values.
-fn statement(span: &Value) -> &str {
+pub(crate) fn statement(span: &Value) -> &str {
     let attrs = &span["attrs"];
     [
         text(attrs, "db.fingerprint"),
