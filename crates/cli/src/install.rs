@@ -132,9 +132,10 @@ pub struct Options {
     pub command: Option<Vec<String>>,
     pub force: bool,
     pub instructions: bool,
-    /// `--dir` and `--values`, passed on to `mcp` when the configs run the agent itself.
+    /// `--dir`, `--values` and `--apps`, passed on to `mcp` when the configs run the agent itself.
     pub dir: Option<PathBuf>,
     pub values: bool,
+    pub apps: bool,
 }
 
 /// What a config runs.
@@ -217,6 +218,9 @@ fn server(options: &Options, on_path: bool, exe: &Path) -> (Server, String) {
     }
     if options.values {
         args.push("--values".into());
+    }
+    if options.apps {
+        args.push("--apps".into());
     }
     if on_path {
         let server = Server {
@@ -1209,6 +1213,7 @@ model = \"gpt-5-mini\"
             instructions: true,
             dir: Some(".tp".into()),
             values: true,
+            apps: true,
         };
         assert_eq!(
             server(&options, true, Path::new("/opt/tracepanel-agent")),
@@ -1219,7 +1224,8 @@ model = \"gpt-5-mini\"
                         "mcp".into(),
                         "--dir".into(),
                         ".tp".into(),
-                        "--values".into()
+                        "--values".into(),
+                        "--apps".into()
                     ],
                 },
                 "tracepanel-agent is on PATH".into()
@@ -1230,6 +1236,7 @@ model = \"gpt-5-mini\"
                 &Options {
                     dir: None,
                     values: false,
+                    apps: false,
                     ..options
                 },
                 false,

@@ -2533,3 +2533,320 @@ async fn report_says_when_it_writes_no_snapshot() {
         ("after is required".to_owned(), true)
     );
 }
+
+/// What a client that renders MCP Apps declares.
+fn renders_apps() -> Value {
+    json!({"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}})
+}
+
+/// A stateless request from a client with `capabilities`.
+fn modern_from(id: i64, method: &str, params: Value, capabilities: Value) -> Value {
+    let mut request = modern(id, method, params);
+    request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"] = capabilities;
+    request
+}
+
+fn with_apps(server: Server) -> Server {
+    server.with_apps(
+        tracepanel_server::snapshot_data,
+        tracepanel_server::viewer_page,
+    )
+}
+
+/// The replies of a client that opens with `initialize`, declaring `capabilities`, then sends `requests`.
+async fn initialized(server: &Server, capabilities: Value, requests: &[Value]) -> Vec<Value> {
+    let mut messages = vec![
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": capabilities,
+            "clientInfo": {"name": "claude-ai", "version": "1"},
+        }}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    ];
+    messages.extend(requests.iter().cloned());
+    exchange(server, &messages).await
+}
+
+fn get_trace_call(id: i64) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+        "name": "get_trace", "arguments": {"id": N_PLUS_ONE},
+    }})
+}
+
+#[tokio::test]
+async fn without_apps_nothing_changes_for_a_client_that_renders_them() {
+    let server = Server::new(store("apps-off", &examples()), false);
+    let plain = initialized(
+        &server,
+        json!({}),
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            get_trace_call(2),
+        ],
+    )
+    .await;
+    let replies = initialized(
+        &server,
+        renders_apps(),
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            get_trace_call(2),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "ui://tracepanel/trace"}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "ui_trace_snapshot", "arguments": {"id": N_PLUS_ONE},
+            }}),
+        ],
+    )
+    .await;
+
+    assert_eq!(replies[0]["result"]["capabilities"], json!({"tools": {}}));
+    assert_eq!(replies[..3], plain[..]);
+
+    assert_eq!(
+        replies[3],
+        json!({"jsonrpc": "2.0", "id": 3, "error": {"code": -32601, "message": "resources/read"}})
+    );
+    assert_eq!(
+        replies[4],
+        json!({"jsonrpc": "2.0", "id": 4, "error": {"code": -32602, "message": "unknown tool: ui_trace_snapshot"}})
+    );
+}
+
+#[tokio::test]
+async fn with_apps_a_client_that_does_not_render_them_gets_the_same_answers() {
+    let dir = store("apps-plain", &examples());
+    let off = Server::new(dir.clone(), false);
+    let on = with_apps(Server::new(dir, false));
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        get_trace_call(2),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "compare_traces", "arguments": {"before": N_PLUS_ONE, "after": FIXED},
+        }}),
+    ];
+    let plain = initialized(&off, json!({}), &requests).await;
+    // A client that renders something else, or no MIME type the viewer is.
+    let other = json!({"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html"]}}});
+
+    for capabilities in [json!({}), other] {
+        let replies = initialized(&on, capabilities, &requests).await;
+
+        assert_eq!(
+            replies[0]["result"]["capabilities"],
+            json!({
+                "extensions": {"io.modelcontextprotocol/ui": {}},
+                "resources": {},
+                "tools": {},
+            })
+        );
+        assert_eq!(replies[1..], plain[1..]);
+    }
+    let unknown = exchange(
+        &on,
+        &[modern(
+            1,
+            "tools/call",
+            json!({"name": "ui_trace_snapshot", "arguments": {"id": N_PLUS_ONE}}),
+        )],
+    )
+    .await;
+    assert_eq!(
+        unknown[0],
+        json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "unknown tool: ui_trace_snapshot"}})
+    );
+}
+
+#[tokio::test]
+async fn with_apps_the_trace_shows_in_a_client_that_renders_them() {
+    let dir = store("apps-on", &examples());
+    let off = Server::new(dir.clone(), false);
+    let on = with_apps(Server::new(dir.clone(), false));
+    let calls = [
+        ("get_trace", json!({"id": N_PLUS_ONE})),
+        (
+            "compare_traces",
+            json!({"before": N_PLUS_ONE, "after": FIXED}),
+        ),
+    ];
+    let mut requests = vec![modern_from(1, "tools/list", json!({}), renders_apps())];
+    for (at, (name, arguments)) in calls.iter().enumerate() {
+        requests.push(modern_from(
+            2 + at as i64,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+            renders_apps(),
+        ));
+    }
+    let replies = exchange(&on, &requests).await;
+    let plain = exchange(
+        &off,
+        &calls
+            .iter()
+            .map(|(name, arguments)| {
+                modern(
+                    2,
+                    "tools/call",
+                    json!({"name": name, "arguments": arguments}),
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+    .await;
+
+    let tools = replies[0]["result"]["tools"].as_array().unwrap();
+    let mut listed: Vec<&str> = TOOLS.to_vec();
+    listed.push("ui_trace_snapshot");
+    assert_eq!(names(&replies[0]["result"]["tools"]), listed);
+    let viewers: Vec<(&str, &Value)> = tools
+        .iter()
+        .filter_map(|tool| Some((tool["name"].as_str()?, tool.get("_meta")?)))
+        .collect();
+    assert_eq!(
+        viewers,
+        [
+            (
+                "get_trace",
+                &json!({"ui": {"resourceUri": "ui://tracepanel/trace"}})
+            ),
+            (
+                "compare_traces",
+                &json!({"ui": {"resourceUri": "ui://tracepanel/trace"}})
+            ),
+            (
+                "report",
+                &json!({"ui": {"resourceUri": "ui://tracepanel/trace"}})
+            ),
+            ("ui_trace_snapshot", &json!({"ui": {"visibility": ["app"]}})),
+        ]
+    );
+    // Only the app sees it: the host leaves it out of the model's tools.
+    assert_eq!(
+        tools.last().unwrap(),
+        &json!({
+            "name": "ui_trace_snapshot",
+            "title": "A trace's snapshot, for the viewer",
+            "description": "For Tracepanel's trace viewer only: one part of a trace's snapshot as JSON.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "The trace's id."},
+                    "part": {"type": "integer", "minimum": 0, "default": 0, "description": "Which part, from 0."},
+                },
+                "required": ["id"],
+                "additionalProperties": false,
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false},
+            "_meta": {"ui": {"visibility": ["app"]}},
+        })
+    );
+
+    // The text is the same; the viewer finds the traces in structuredContent.
+    let get_trace = &replies[1]["result"];
+    assert_eq!(get_trace["content"], plain[0]["result"]["content"]);
+    assert_eq!(get_trace["structuredContent"], json!({"id": N_PLUS_ONE}));
+    assert_eq!(plain[0]["result"].get("structuredContent"), None);
+
+    let compare = &replies[2]["result"];
+    assert_eq!(compare["content"], plain[1]["result"]["content"]);
+    assert_eq!(
+        compare["structuredContent"],
+        plain[1]["result"]["structuredContent"]
+    );
+    assert_eq!(
+        (
+            &compare["structuredContent"]["before"]["id"],
+            &compare["structuredContent"]["after"]["id"]
+        ),
+        (&json!(N_PLUS_ONE), &json!(FIXED))
+    );
+}
+
+#[tokio::test]
+async fn the_viewer_and_the_snapshots_it_asks_for() {
+    let dir = store("apps-viewer", &examples());
+    let on = with_apps(Server::new(dir.clone(), false));
+    let replies = initialized(
+        &on,
+        renders_apps(),
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "resources/list"}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": "ui://tracepanel/trace"}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": "ui://tracepanel/other"}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "ui_trace_snapshot", "arguments": {"id": N_PLUS_ONE},
+            }}),
+            json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {
+                "name": "ui_trace_snapshot", "arguments": {"id": N_PLUS_ONE, "part": 1},
+            }}),
+            json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
+                "name": "ui_trace_snapshot", "arguments": {"id": "01M4GPC1BHG83SW8X460V23TM9"},
+            }}),
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        replies[1],
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"resources": [{
+            "uri": "ui://tracepanel/trace",
+            "name": "trace-viewer",
+            "title": "Tracepanel trace viewer",
+            "description": "A trace as the console shows it: call tree, issues, SQL, logs; before and after for a compare.",
+            "mimeType": "text/html;profile=mcp-app",
+        }]}})
+    );
+
+    let page = tracepanel_server::viewer_page().unwrap();
+    assert_eq!(
+        replies[2],
+        json!({"jsonrpc": "2.0", "id": 2, "result": {"contents": [{
+            "uri": "ui://tracepanel/trace",
+            "mimeType": "text/html;profile=mcp-app",
+            "text": page,
+            "_meta": {"ui": {"prefersBorder": true}},
+        }]}})
+    );
+    assert!(page.starts_with("<!doctype html>"));
+
+    assert_eq!(
+        replies[3]["error"],
+        json!({"code": -32002, "message": "no resource ui://tracepanel/other"})
+    );
+
+    // One part: the snapshot the console's Share makes, as JSON.
+    let reader = tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&dir));
+    let mut snapshot = tracepanel_server::snapshot_data(&reader, N_PLUS_ONE, false, None)
+        .unwrap()
+        .unwrap();
+    let part = &replies[4]["result"];
+    let mut sent: Value =
+        serde_json::from_str(part["structuredContent"]["data"].as_str().unwrap()).unwrap();
+    // Made a moment apart.
+    assert!(sent["created"].as_i64().unwrap() <= snapshot["created"].as_i64().unwrap());
+    sent["created"] = json!(0);
+    snapshot["created"] = json!(0);
+    assert_eq!(sent, snapshot);
+    assert_eq!(
+        part["content"],
+        json!([{"type": "text", "text": format!("Part 1 of 1 of trace {N_PLUS_ONE}'s snapshot.")}])
+    );
+    assert_eq!(
+        part["structuredContent"],
+        json!({
+            "id": N_PLUS_ONE,
+            "part": 0,
+            "parts": 1,
+            "data": part["structuredContent"]["data"],
+            "console": null,
+        })
+    );
+
+    assert_eq!(
+        replies[5]["result"],
+        json!({"content": [{"type": "text", "text": "the snapshot has 1 parts, not 2"}], "isError": true})
+    );
+    assert_eq!(
+        replies[6]["result"],
+        json!({"content": [{"type": "text", "text": "trace 01M4GPC1BHG83SW8X460V23TM9 is not stored"}], "isError": true})
+    );
+}
