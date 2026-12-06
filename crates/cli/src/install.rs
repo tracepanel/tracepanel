@@ -4,7 +4,7 @@
 //! Code reads `AGENTS.md` only without it). Other servers, keys, comments and the text around the block stay as they
 //! were; a second run changes nothing; a `tracepanel` server that runs something else stays unless `--force`.
 
-use crate::jsonc;
+use crate::{jsonc, project};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -123,7 +123,7 @@ pub fn parse_clients(value: &str) -> Result<Vec<Client>, String> {
     Ok(clients)
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     pub uninstall: bool,
     /// `--client`; else the clients whose files the project has.
@@ -202,60 +202,72 @@ pub fn split_command(line: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
-/// The server to write, and how its command was chosen.
-fn server(options: &Options, on_path: bool, exe: &Path) -> (Server, String) {
-    if let Some(words) = &options.command {
-        let server = Server {
-            command: words[0].clone(),
-            args: words[1..].to_vec(),
-        };
-        return (server, "as given".into());
-    }
-    let mut args = vec!["mcp".to_owned()];
+/// The server to write, how its command was chosen, and the other projects found beside the one it is for.
+fn server(
+    options: &Options,
+    root: &Path,
+    exe: &Path,
+    programs: &project::Programs,
+) -> (Server, String, Vec<String>) {
+    let mut also = Vec::new();
+    let (words, why) = if let Some(words) = &options.command {
+        (Some(words.clone()), "as given".into())
+    } else {
+        let found = project::find(root);
+        match found.split_first() {
+            None => (None, String::new()),
+            Some((first, rest)) => {
+                let agent = if programs.which("tracepanel-agent").is_some() {
+                    "tracepanel-agent".to_owned()
+                } else {
+                    exe.display().to_string()
+                };
+                also = rest
+                    .iter()
+                    .map(|found| project::also(found, programs, &agent))
+                    .collect();
+                let choice = project::choose(first, programs);
+                (choice.command, choice.why)
+            }
+        }
+    };
+    let mut flags = Vec::new();
     if let Some(dir) = &options.dir {
-        args.extend(["--dir".to_owned(), dir.display().to_string()]);
+        flags.extend(["--dir".to_owned(), dir.display().to_string()]);
     }
     if options.values {
-        args.push("--values".into());
+        flags.push("--values".into());
     }
-    if on_path {
+    if let Some(words) = words {
         let server = Server {
+            command: words[0].clone(),
+            args: words[1..].iter().cloned().chain(flags).collect(),
+        };
+        return (server, why, also);
+    }
+    let args = std::iter::once("mcp".to_owned()).chain(flags).collect();
+    let agent = if programs.which("tracepanel-agent").is_some() {
+        Server {
             command: "tracepanel-agent".into(),
             args,
-        };
-        (server, "tracepanel-agent is on PATH".into())
+        }
     } else {
-        let server = Server {
+        Server {
             command: exe.display().to_string(),
             args,
-        };
-        (
-            server,
-            "tracepanel-agent isn't on PATH: the full path to this one".into(),
-        )
-    }
-}
-
-/// Whether `tracepanel-agent` is a program on PATH.
-fn on_path() -> bool {
-    let name = if cfg!(windows) {
-        "tracepanel-agent.exe"
-    } else {
-        "tracepanel-agent"
+        }
     };
-    std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| {
-            let file = dir.join(name);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.metadata()
-                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-            }
-            #[cfg(not(unix))]
-            file.is_file()
-        })
-    })
+    let how = if agent.command == "tracepanel-agent" {
+        "tracepanel-agent is on PATH"
+    } else {
+        "tracepanel-agent isn't on PATH: the full path to this one"
+    };
+    let why = if why.is_empty() {
+        format!("no Python, JavaScript or Go project with Tracepanel here; {how}")
+    } else {
+        format!("{why}; {how}")
+    };
+    (agent, why, also)
 }
 
 /// What setting up a config came to.
@@ -662,17 +674,25 @@ pub fn run(options: &Options, root: &Path, exe: &Path, out: &mut impl Write) -> 
     if options.uninstall {
         uninstall(options, root, out)
     } else {
-        install(options, root, &server(options, on_path(), exe), out)
+        install(
+            options,
+            root,
+            &server(options, root, exe, &project::Programs::from_env()),
+            out,
+        )
     }
 }
 
 fn install(
     options: &Options,
     root: &Path,
-    (server, why): &(Server, String),
+    (server, why, also): &(Server, String, Vec<String>),
     out: &mut impl Write,
 ) -> bool {
     let _ = writeln!(out, "Command: {} ({why})", server.line());
+    for line in also {
+        let _ = writeln!(out, "{line}");
+    }
     let clients = match &options.clients {
         Some(clients) => clients.clone(),
         None => {
@@ -1201,6 +1221,30 @@ model = \"gpt-5-mini\"
             Err("--command has a ' that doesn't close".into())
         );
 
+        // Not in a project of an SDK: the agent, with --dir and --values.
+        let root = std::env::temp_dir().join(format!("tracepanel-install-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("tracepanel-agent"), "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                bin.join("tracepanel-agent"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let on_path = project::Programs {
+            path: vec![bin],
+            go_bin: None,
+        };
+        let off_path = project::Programs {
+            path: Vec::new(),
+            go_bin: None,
+        };
+        let exe = Path::new("/opt/tracepanel-agent");
         let options = Options {
             uninstall: false,
             clients: None,
@@ -1211,7 +1255,7 @@ model = \"gpt-5-mini\"
             values: true,
         };
         assert_eq!(
-            server(&options, true, Path::new("/opt/tracepanel-agent")),
+            server(&options, &root, exe, &on_path),
             (
                 Server {
                     command: "tracepanel-agent".into(),
@@ -1222,27 +1266,90 @@ model = \"gpt-5-mini\"
                         "--values".into()
                     ],
                 },
-                "tracepanel-agent is on PATH".into()
+                "no Python, JavaScript or Go project with Tracepanel here; tracepanel-agent is on PATH"
+                    .into(),
+                Vec::new()
             )
         );
+        let bare = Options {
+            dir: None,
+            values: false,
+            ..options
+        };
         assert_eq!(
-            server(
-                &Options {
-                    dir: None,
-                    values: false,
-                    ..options
-                },
-                false,
-                Path::new("/opt/tracepanel-agent")
-            ),
+            server(&bare, &root, exe, &off_path),
             (
                 Server {
                     command: "/opt/tracepanel-agent".into(),
                     args: vec!["mcp".into()],
                 },
-                "tracepanel-agent isn't on PATH: the full path to this one".into()
+                "no Python, JavaScript or Go project with Tracepanel here; tracepanel-agent isn't on \
+                 PATH: the full path to this one"
+                    .into(),
+                Vec::new()
             )
         );
+
+        // A project's SDK: its command, with --dir and --values after it, and the other project beside it.
+        std::fs::write(
+            root.join("go.mod"),
+            "require github.com/tracepanel/tracepanel-go v0.17.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            "{\"dependencies\": {\"@tracepanel/js\": \"0.17.0\"}}",
+        )
+        .unwrap();
+        assert_eq!(
+            server(
+                &Options {
+                    values: true,
+                    ..bare.clone()
+                },
+                &root,
+                exe,
+                &off_path
+            ),
+            (
+                Server {
+                    command: "npx".into(),
+                    args: vec!["@tracepanel/js".into(), "mcp".into(), "--values".into()],
+                },
+                "package.json: a JavaScript project".into(),
+                vec![
+                    "Also a Go project (go.mod): --command \"go run \
+                     github.com/tracepanel/tracepanel-go/cmd/tracepanel mcp\" writes its command"
+                        .into()
+                ]
+            )
+        );
+
+        // --command, as given, with them too.
+        let given = Options {
+            command: Some(split_command("uv run tracepanel mcp").unwrap()),
+            dir: Some(".tp".into()),
+            values: false,
+            ..bare.clone()
+        };
+        assert_eq!(
+            server(&given, &root, exe, &off_path),
+            (
+                Server {
+                    command: "uv".into(),
+                    args: vec![
+                        "run".into(),
+                        "tracepanel".into(),
+                        "mcp".into(),
+                        "--dir".into(),
+                        ".tp".into()
+                    ],
+                },
+                "as given".into(),
+                Vec::new()
+            )
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

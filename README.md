@@ -201,9 +201,12 @@ also adds a short block on when to use the tools to `AGENTS.md`, and to
 `CLAUDE.md` when there is one. `--no-instructions` leaves them alone, and
 `tracepanel-agent mcp uninstall` removes what it added.
 
-With the Python SDK under uv, the command to run is `uv run tracepanel mcp`.
-With the JavaScript SDK, it is `npx @tracepanel/js mcp`. `--command` writes it
-into the configs instead, as in
+The configs run the command of the project's SDK, which reads the store it
+keeps. It looks from the directory up for the project: `uv run tracepanel mcp`
+under uv, `npx @tracepanel/js mcp` (or `pnpm exec`, `yarn`, `bun run` by the
+lockfile), `go run github.com/tracepanel/tracepanel-go/cmd/tracepanel mcp`.
+Java projects and others run `tracepanel-agent mcp`. The first line says which
+and why. `--command` names another, as in
 `tracepanel-agent mcp install --command "uv run tracepanel mcp"`.
 
 The tools find a trace, read it in a few lines, wait for the request the

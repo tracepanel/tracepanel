@@ -7,6 +7,9 @@
 - `tracepanel-agent mcp install` sets the MCP server up for Claude Code,
   Cursor, VS Code and Codex in the project, with when to use it in
   `AGENTS.md` and `CLAUDE.md`. `mcp uninstall` takes it out.
+- `mcp install` writes the project's SDK command (`uv run tracepanel mcp`,
+  `npx @tracepanel/js mcp`, `go run …`), found from the directory up.
+  `--dir` and `--values` go after `--command` too.
 - MCP: `request` and `request_write` call the app on this machine and return
   the trace it left. `check` says PASS or FAIL against the budgets in
   `tracepanel.toml` and the baseline `baseline_save` keeps.
