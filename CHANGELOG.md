@@ -21,9 +21,14 @@
 - MCP Apps, off by default (`mcp --apps`): `get_trace`, `compare_traces` and
   `report` show the trace in chat apps that render them, such as Claude and
   ChatGPT. Other clients get the same text.
+- The console's Agent page: each MCP session's calls as a timeline, with
+  verdicts, traces, before and after, and reports. `annotate` and `report`
+  add notes to a trace. `by:agent` and `session:` find the agent's traces.
 
 ### Changed
 
+- The store's format is now version 25. The agent starts a new store file,
+  `traces.v25.sqlite3`, and doesn't read the old one, which you can delete.
 - Share gets its file from the agent, which makes it for `report` too. A
   snapshot with values shows the query plans it carries.
 - The agent is no longer published to Maven Central: the Java SDK downloads

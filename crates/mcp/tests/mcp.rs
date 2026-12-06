@@ -17,7 +17,7 @@ const VERSIONS: [&str; 5] = [
     "2025-11-25",
     "2026-07-28",
 ];
-const TOOLS: [&str; 15] = [
+const TOOLS: [&str; 16] = [
     "find_traces",
     "get_trace",
     "get_profile",
@@ -33,6 +33,7 @@ const TOOLS: [&str; 15] = [
     "check",
     "baseline_save",
     "report",
+    "annotate",
 ];
 
 fn example(name: &str) -> Value {
@@ -336,8 +337,8 @@ async fn every_tool_says_what_it_changes_and_takes() {
             "baseline_save" => json!({
                 "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false,
             }),
-            // A new folder of files under .tracepanel/reports each time.
-            "report" => json!({
+            // A new folder of files under .tracepanel/reports each time; a note in the store each time.
+            "report" | "annotate" => json!({
                 "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false,
             }),
             _ => json!({"readOnlyHint": true, "openWorldHint": false}),
@@ -729,9 +730,9 @@ async fn mistakes_come_back_for_the_model_to_correct() {
     assert_eq!(
         tool(&server, "find_traces", json!({"query": "colour:red"})).await,
         (
-            "Unknown filter 'colour'. Use one of: cache, call, call_duration, db, duration, group, has, kind, method, name, \
-             operation, path, peer, queries, queue, route, service, since, span, state, status, system, task, trace, until, \
-             user, view"
+            "Unknown filter 'colour'. Use one of: by, cache, call, call_duration, db, duration, group, has, kind, method, \
+             name, operation, path, peer, queries, queue, route, service, session, since, span, state, status, system, \
+             task, trace, until, user, view"
                 .to_owned(),
             true
         )
@@ -2849,4 +2850,331 @@ async fn the_viewer_and_the_snapshots_it_asks_for() {
         replies[6]["result"],
         json!({"content": [{"type": "text", "text": "trace 01M4GPC1BHG83SW8X460V23TM9 is not stored"}], "isError": true})
     );
+}
+
+#[tokio::test]
+async fn annotate_leaves_a_note_on_the_trace() {
+    let dir = store("annotate", &examples());
+    let server = Server::new(dir.clone(), false);
+
+    let noted = tool(
+        &server,
+        "annotate",
+        json!({"trace": N_PLUS_ONE, "text": "N+1 removed with select_related(), commit abc123"}),
+    )
+    .await;
+    let missing = tool(
+        &server,
+        "annotate",
+        json!({"trace": "NOPE", "text": "lost"}),
+    )
+    .await;
+    let long = tool(
+        &server,
+        "annotate",
+        json!({"trace": N_PLUS_ONE, "text": "x".repeat(501)}),
+    )
+    .await;
+    let mut notes = tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&dir))
+        .related(N_PLUS_ONE)
+        .unwrap()["notes"]
+        .clone();
+    notes[0]["time"] = json!("<time>");
+    notes[0]["session_id"] = json!("<session>");
+
+    assert_eq!(
+        noted,
+        (
+            "Noted on 01M4GPC1BHG83SW8X460V23TM0  GET / → 200 · 28 ms · 151 SQL (3 ms) · view blog.views.post_list:
+  N+1 removed with select_related(), commit abc123
+The console and the panel show it on the trace."
+                .to_owned(),
+            false
+        )
+    );
+    assert_eq!(
+        missing,
+        (
+            "No trace NOPE: find_traces lists the recent ones.".to_owned(),
+            true
+        )
+    );
+    assert_eq!(
+        long,
+        (
+            "text is a short note: at most 500 characters, not 501".to_owned(),
+            true
+        )
+    );
+    assert_eq!(
+        notes,
+        json!([{
+            "id": 1, "time": "<time>", "source": "annotate",
+            "text": "N+1 removed with select_related(), commit abc123", "session_id": "<session>", "client": "",
+        }])
+    );
+}
+
+/// A session as the console reads it, its times and id named.
+fn named_session(mut session: Value) -> Value {
+    for key in ["id", "started", "last_seen"] {
+        session[key] = json!(format!("<{key}>"));
+    }
+    for call in session["calls"].as_array_mut().into_iter().flatten() {
+        call["time"] = json!("<time>");
+        call["duration"] = json!("<duration>");
+    }
+    session
+}
+
+#[tokio::test]
+async fn each_call_is_recorded_in_the_session_of_its_connection() {
+    let dir = store(
+        "session",
+        &[
+            example("python-django-n-plus-one.json"),
+            fixed_root("01M4GPC1ESW50X1ZHJJ3ZNP7V3"),
+        ],
+    );
+    let server = Server::new(dir.clone(), false);
+    let call = |id: i64, name: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let replies = exchange(
+        &server,
+        &[
+            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "claude-code", "version": "2.1.3"},
+            }}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            call(1, "get_trace", json!({"id": N_PLUS_ONE})),
+            call(
+                2,
+                "check",
+                json!({"trace": N_PLUS_ONE, "rules": {"sql_max": 10, "no_new_issues": false}}),
+            ),
+            call(
+                3,
+                "compare_traces",
+                json!({"before": N_PLUS_ONE, "after": "01M4GPC1ESW50X1ZHJJ3ZNP7V3"}),
+            ),
+            call(
+                4,
+                "annotate",
+                json!({"trace": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "text": "select_related() added"}),
+            ),
+            call(5, "get_trace", json!({"id": "01M4GPC1BHG83SW8X460V2ZZZZ"})),
+            call(
+                6,
+                "find_traces",
+                json!({"query": "route:/", "headers": {"X-Secret": "s3cret"}}),
+            ),
+        ],
+    )
+    .await;
+    // Another connection: a session of its own.
+    tool(&server, "list_issues", json!({})).await;
+    let reader = tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&dir));
+    let sessions = reader.agent_sessions(10).unwrap();
+    let first = sessions
+        .iter()
+        .find(|session| session["client"] == "claude-code")
+        .unwrap();
+    let mut session = reader
+        .agent_session(first["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    let traces = session.as_object_mut().unwrap().remove("traces").unwrap();
+
+    assert_eq!(replies.len(), 7);
+    assert_eq!(sessions.len(), 2);
+    let project = dir.file_name().unwrap().to_str().unwrap();
+    assert_eq!(
+        named_session(session),
+        json!({
+            "id": "<id>", "client": "claude-code", "client_version": "2.1.3", "transport": "stdio",
+            "project": project, "started": "<started>", "last_seen": "<last_seen>",
+            "counts": {
+                "calls": 6, "requests": 0, "checks_passed": 0, "checks_failed": 1, "reports": 0, "notes": 1,
+                "refused": 1,
+            },
+            "calls": [
+                {
+                    "id": 1, "time": "<time>", "duration": "<duration>", "tool": "get_trace",
+                    "args": {"id": N_PLUS_ONE}, "ok": true, "verdict": null,
+                    "summary": "GET / → 200 · 28 ms · 151 SQL (3 ms) · view blog.views.post_list", "detail": {},
+                    "traces": [N_PLUS_ONE],
+                },
+                {
+                    "id": 2, "time": "<time>", "duration": "<duration>", "tool": "check",
+                    "args": {"trace": N_PLUS_ONE, "rules": {"sql_max": 10, "no_new_issues": false}}, "ok": true,
+                    "verdict": "FAIL",
+                    "summary": "sql 151 > 10 (rules)",
+                    "detail": {"endpoints": [{
+                        "endpoint": "GET /", "verdict": "FAIL", "traces": [N_PLUS_ONE],
+                        "results": [
+                            {"rule": "no_errors", "status": "ok", "text": "no errors", "trace": null},
+                            {"rule": "sql_max", "status": "fail", "text": "sql 151 > 10 (rules)", "trace": N_PLUS_ONE},
+                        ],
+                    }]},
+                    "traces": [N_PLUS_ONE],
+                },
+                {
+                    "id": 3, "time": "<time>", "duration": "<duration>", "tool": "compare_traces",
+                    "args": {"before": N_PLUS_ONE, "after": "01M4GPC1ESW50X1ZHJJ3ZNP7V3"}, "ok": true,
+                    "verdict": null, "summary": "151 → 2 SQL, 28 ms → 6 ms, 3 fixed",
+                    "detail": {
+                        "before": {"id": N_PLUS_ONE, "duration_us": 27_637, "sql": 151, "status": "ok", "issues": 3},
+                        "after": {
+                            "id": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "duration_us": 6_032, "sql": 2, "status": "ok",
+                            "issues": 0,
+                        },
+                    },
+                    "traces": [N_PLUS_ONE, "01M4GPC1ESW50X1ZHJJ3ZNP7V3"],
+                },
+                {
+                    "id": 4, "time": "<time>", "duration": "<duration>", "tool": "annotate",
+                    "args": {"trace": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "text": "select_related() added"}, "ok": true,
+                    "verdict": null, "summary": "select_related() added", "detail": {},
+                    "traces": ["01M4GPC1ESW50X1ZHJJ3ZNP7V3"],
+                },
+                {
+                    "id": 5, "time": "<time>", "duration": "<duration>", "tool": "get_trace",
+                    "args": {"id": "01M4GPC1BHG83SW8X460V2ZZZZ"}, "ok": false, "verdict": null,
+                    "summary": "No trace 01M4GPC1BHG83SW8X460V2ZZZZ: find_traces lists the recent ones.",
+                    "detail": {}, "traces": [],
+                },
+                {
+                    "id": 6, "time": "<time>", "duration": "<duration>", "tool": "find_traces",
+                    "args": {"query": "route:/", "headers": ["X-Secret"]}, "ok": true, "verdict": null,
+                    "summary": "2 traces", "detail": {}, "traces": [],
+                },
+            ],
+        })
+    );
+    let mut stored: Vec<&String> = traces.as_object().unwrap().keys().collect();
+    stored.sort();
+    assert_eq!(
+        stored,
+        ["01M4GPC1BHG83SW8X460V23TM0", "01M4GPC1ESW50X1ZHJJ3ZNP7V3"]
+    );
+    // Read, not made: no trace here is the agent's own.
+    assert_eq!(traces[N_PLUS_ONE]["agent"], false);
+}
+
+#[tokio::test]
+async fn a_report_notes_its_summary_on_the_after_trace() {
+    let dir = store(
+        "report-note",
+        &[
+            example("python-django-n-plus-one.json"),
+            fixed_root("01M4GPC1ESW50X1ZHJJ3ZNP7V3"),
+        ],
+    );
+    let server =
+        Server::new(dir.clone(), false).with_snapshot_file(tracepanel_server::snapshot_file);
+
+    tool_result(
+        &server,
+        "report",
+        json!({"before": N_PLUS_ONE, "after": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "title": "Fix N+1 in the post list"}),
+    )
+    .await;
+    let reader = tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&dir));
+    let mut notes = reader.related("01M4GPC1ESW50X1ZHJJ3ZNP7V3").unwrap()["notes"].clone();
+    notes[0]["time"] = json!("<time>");
+    notes[0]["session_id"] = json!("<session>");
+    let session = reader.agent_sessions(1).unwrap()[0]["id"].clone();
+    let mut call = reader
+        .agent_session(session.as_str().unwrap())
+        .unwrap()
+        .unwrap()["calls"][0]
+        .take();
+    call["time"] = json!("<time>");
+    call["duration"] = json!("<duration>");
+    let folder = std::fs::read_dir(dir.join("reports"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+
+    assert_eq!(
+        notes,
+        json!([{
+            "id": 1, "time": "<time>", "source": "report",
+            "text": "Fix N+1 in the post list: GET /: 151 → 2 SQL, 28 ms → 6 ms, 3 N+1 fixed",
+            "session_id": "<session>", "client": "",
+        }])
+    );
+    assert_eq!(reader.related(N_PLUS_ONE).unwrap().get("notes"), None);
+
+    assert_eq!(
+        call,
+        json!({
+            "id": 1, "time": "<time>", "duration": "<duration>", "tool": "report",
+            "args": {"before": N_PLUS_ONE, "after": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "title": "Fix N+1 in the post list"},
+            "ok": true, "verdict": null, "summary": "GET /: 151 → 2 SQL, 28 ms → 6 ms, 3 N+1 fixed",
+            "detail": {
+                "title": "Fix N+1 in the post list", "endpoint": "GET /",
+                "before": {
+                    "id": N_PLUS_ONE, "duration_us": 27_637, "sql": 151, "status": "ok", "http_status": 200,
+                    "issues": 3, "link": null,
+                },
+                "after": {
+                    "id": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "duration_us": 6_032, "sql": 2, "status": "ok",
+                    "http_status": 200, "issues": 0, "link": null,
+                },
+                "issues": {"fixed": 3, "new": 0, "still": 0},
+                "files": {
+                    "report": format!("reports/{folder}/report.md"),
+                    "before": format!("reports/{folder}/fix-n-plus-1-in-the-post-list-before.html"),
+                    "after": format!("reports/{folder}/fix-n-plus-1-in-the-post-list-after.html"),
+                },
+            },
+            "traces": [N_PLUS_ONE, "01M4GPC1ESW50X1ZHJJ3ZNP7V3"],
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_request_the_agent_made_is_its_own() {
+    let dir = store("request-made", &[]);
+    let (port, _told) = app(dir.clone(), true);
+    let server =
+        Server::new(dir.clone(), false).with_app_url(Some(format!("http://127.0.0.1:{port}")));
+
+    let (text, failed) = tool(
+        &server,
+        "request",
+        json!({"path": "/?page=2", "headers": {"Authorization": "Bearer secret"}, "body": "x"}),
+    )
+    .await;
+    let reader = tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&dir));
+    let made = reader.search_traces("by:agent", 10, None).unwrap().items;
+    let session = reader.agent_sessions(1).unwrap()[0]["id"].clone();
+    let call = reader
+        .agent_session(session.as_str().unwrap())
+        .unwrap()
+        .unwrap()["calls"][0]
+        .clone();
+
+    assert!(!failed, "{text}");
+    let id = format!("01M4GPC1BHG83SW8X460V2{:04}", port % 10000);
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0]["id"], json!(id));
+    assert_eq!(made[0]["agent"], true);
+    // No values: the query, the headers' values and the body stay out.
+    assert_eq!(
+        call["args"],
+        json!({"path": "/?…", "headers": ["Authorization"], "body": "…"})
+    );
+    assert_eq!(
+        call["summary"],
+        "GET / → 200 · 28 ms · 151 SQL (3 ms) · view blog.views.post_list · 3 issues"
+    );
+    assert_eq!(call["detail"], json!({"method": "GET", "status": 200}));
+    assert_eq!(call["traces"], json!([id]));
 }

@@ -469,6 +469,7 @@ pub(crate) fn report(server: &Server, args: &Value) -> Result<Answer, Refusal> {
     Ok(Answer {
         text: markdown,
         structured: Some(structured),
+        facts: Value::Null,
     })
 }
 

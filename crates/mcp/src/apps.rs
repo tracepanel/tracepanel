@@ -171,6 +171,7 @@ pub(crate) fn snapshot_part(server: &Server, apps: &Apps, args: &Value) -> Resul
             "data": data,
             "console": server.console().trace(&id, None, None),
         })),
+        facts: Value::Null,
     })
 }
 

@@ -274,6 +274,23 @@ console's Share makes, to attach to the pull request. Without `--values` the
 snapshots leave the values out, as Share does. Every answer ends with a link
 to the trace, tab and row it names in the console, when the console runs.
 
+### What the coding agent did
+
+The console's Agent page shows what each coding agent session did, so you see
+the same runtime the agent saw. A session is one MCP connection. Its timeline
+lists each tool call in order: the requests it made with the traces they
+left, each `check` with its verdict and the rules it broke, before and after
+with their numbers, and each report with its files. Traces the agent made
+carry an `agent` mark in the lists. Search finds them with `by:agent`, and a
+session's traces with `session:<id>`.
+
+`annotate` leaves a short note on a trace, such as `N+1 removed with
+select_related()`. `report` adds its summary to the after trace. The notes
+show above the trace's tabs in the console and the panel. The session log
+keeps arguments without values: a path without its query, header names
+without their values, no request body. With `--values` it keeps them all.
+The store keeps the latest 100 sessions.
+
 ### The trace in the chat
 
 Chat apps that render MCP Apps can show the trace itself next to the answer:

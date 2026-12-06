@@ -9,7 +9,8 @@ const STORED: &str =
 
 /// The columns a trace has in lists.
 pub(crate) const LISTING: &str = "id, kind, name, start, duration, status, http_status, method, path, route, view, user_id, \
-    queries, db_time, issues, issue_kinds, errors, logs, mails, db_aliases, cache_aliases, task_state, htmx, service";
+    queries, db_time, issues, issue_kinds, errors, logs, mails, db_aliases, cache_aliases, task_state, htmx, service, \
+    EXISTS (SELECT 1 FROM agent_traces a WHERE a.trace_id = traces.id AND a.role = 'made') AS agent";
 pub(crate) const LIST_COLUMNS: [&str; 3] = ["issue_kinds", "db_aliases", "cache_aliases"];
 pub(crate) const RELATED_LIMIT: i64 = 100;
 
@@ -60,6 +61,7 @@ pub(crate) fn trace_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
             .collect();
         object.insert(column.to_owned(), Value::Array(values));
     }
+    agent_flag(&mut object);
     Ok(Value::Object(object))
 }
 
@@ -385,6 +387,13 @@ pub(crate) fn objects_of(rows: Vec<serde_json::Map<String, Value>>) -> Vec<Value
     rows.into_iter().map(Value::Object).collect()
 }
 
+/// Made by an AI coding agent (its `request`): a boolean, not SQLite's 0/1.
+fn agent_flag(row: &mut serde_json::Map<String, Value>) {
+    if let Some(agent) = row.get_mut("agent") {
+        *agent = Value::Bool(agent.as_i64().is_some_and(|made| made != 0));
+    }
+}
+
 /// A trace row from `SELECT LISTING`, as `_trace_row` makes it for the API.
 pub(crate) fn listed(row: serde_json::Map<String, Value>) -> Value {
     let mut row = row;
@@ -403,6 +412,7 @@ pub(crate) fn listed(row: serde_json::Map<String, Value>) -> Value {
             ),
         );
     }
+    agent_flag(&mut row);
     Value::Object(row)
 }
 
@@ -1116,6 +1126,11 @@ impl Reader {
         }
     }
 
+    /// The store's directory (`.tracepanel`): where `report` writes its files, under `reports/`.
+    pub fn dir(&self) -> Option<&Path> {
+        self.path.parent()
+    }
+
     pub(crate) fn connect(&self) -> rusqlite::Result<Connection> {
         let db = Connection::open(&self.path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -1306,6 +1321,11 @@ impl Reader {
         // Only a task run in a workflow has one.
         if !workflow.is_null() {
             related["workflow"] = workflow;
+        }
+        // What AI coding agents said of it: only a trace with notes has them.
+        let notes = crate::agent::notes(&db, id)?;
+        if !notes.is_empty() {
+            related["notes"] = Value::Array(notes);
         }
         Ok(related)
     }

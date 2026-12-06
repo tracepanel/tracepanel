@@ -5,7 +5,7 @@
 
 use crate::Server;
 use crate::compact::{self, int, text};
-use crate::tools::{Refusal, number, string};
+use crate::tools::{Answer, Refusal, number, string};
 use serde_json::Value;
 use std::io::Read;
 use std::time::{Duration, Instant};
@@ -101,7 +101,7 @@ fn headers(args: &Value) -> Result<Vec<(String, String)>, Refusal> {
 }
 
 /// A request to the app and the trace it left.
-pub(crate) fn request(server: &Server, args: &Value, write: bool) -> Result<String, Refusal> {
+pub(crate) fn request(server: &Server, args: &Value, write: bool) -> Result<Answer, Refusal> {
     let method = match string(args, "method").to_ascii_uppercase() {
         method if method.is_empty() && !write => "GET".to_owned(),
         method => method,
@@ -293,7 +293,11 @@ pub(crate) fn request(server: &Server, args: &Value, write: bool) -> Result<Stri
         "\n{}",
         crate::tools::trace_links(server, &doc, crate::links::trace_tab(&doc))
     ));
-    Ok(out)
+    Ok(Answer {
+        text: out,
+        structured: None,
+        facts: serde_json::json!({"trace": id, "method": method, "path": path, "status": status.as_u16()}),
+    })
 }
 
 /// `512 B`, `4.1 KB`, `2.3 MB`.

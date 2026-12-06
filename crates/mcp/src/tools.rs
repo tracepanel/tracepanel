@@ -223,6 +223,18 @@ pub(crate) fn list() -> Value {
             }),
             vec!["before", "after"],
         ),
+        (
+            "annotate",
+            "Note on a trace",
+            "A short note on a trace for the user: what was changed and why, e.g. `N+1 removed with \
+             select_related(), commit abc123`. The console and the panel show it on the trace, and the console's \
+             Agent page on this session's timeline. report notes its summary on the after trace by itself.",
+            json!({
+                "trace": {"type": "string", "description": "The trace's id."},
+                "text": {"type": "string", "maxLength": 500, "description": "The note: a line or two."},
+            }),
+            vec!["trace", "text"],
+        ),
     ];
     Value::Array(
         tools
@@ -255,8 +267,8 @@ fn annotations(name: &str) -> Value {
         "baseline_save" => json!({
             "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false,
         }),
-        // Writes its files under .tracepanel/reports, a new folder each time.
-        "report" => json!({
+        // Writes its files under .tracepanel/reports, a new folder each time; annotate a note in the store.
+        "report" | "annotate" => json!({
             "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false,
         }),
         _ => json!({"readOnlyHint": true, "openWorldHint": false}),
@@ -464,6 +476,9 @@ pub(crate) fn required(args: &Value, key: &str) -> Result<String, Refusal> {
 pub(crate) struct Answer {
     pub(crate) text: String,
     pub(crate) structured: Option<Value>,
+    /// What the session's record of the call needs that the answer doesn't say as JSON (the trace a request or a
+    /// wait found), never sent to the client.
+    pub(crate) facts: Value,
 }
 
 impl From<String> for Answer {
@@ -471,25 +486,32 @@ impl From<String> for Answer {
         Self {
             text,
             structured: None,
+            facts: Value::Null,
         }
     }
 }
 
-/// A known tool's answer; `None` for a tool that isn't one.
-pub(crate) fn call(server: &Server, name: &str, args: &Value) -> Option<Result<Answer, Refusal>> {
+/// A known tool's answer; `None` for a tool that isn't one. `session`: the session the call is of, for `annotate`.
+pub(crate) fn call(
+    server: &Server,
+    name: &str,
+    args: &Value,
+    session: Option<&str>,
+) -> Option<Result<Answer, Refusal>> {
     let answer = match name {
         "find_traces" => find_traces(server, args),
         "get_trace" => get_trace(server, args).map(Answer::from),
         "get_profile" => get_profile(server, args).map(Answer::from),
-        "wait_for_trace" => wait_for_trace(server, args).map(Answer::from),
+        "wait_for_trace" => wait_for_trace(server, args),
         "compare_traces" => compare_traces(server, args),
         "list_issues" => list_issues(server, args).map(Answer::from),
         "get_issue" => get_issue(server, args).map(Answer::from),
         "list_endpoints" => list_endpoints(server, args).map(Answer::from),
         "list_calls" => list_calls(server, args).map(Answer::from),
         "search_logs" => search_logs(server, args).map(Answer::from),
-        "request" => crate::request::request(server, args, false).map(Answer::from),
-        "request_write" => crate::request::request(server, args, true).map(Answer::from),
+        "request" => crate::request::request(server, args, false),
+        "request_write" => crate::request::request(server, args, true),
+        "annotate" => crate::session::annotate(server, args, session),
         "check" => check_tool(server, args),
         "report" => crate::report::report(server, args),
         "baseline_save" => check::save_baseline(&server.dir, &string(args, "query"))
@@ -499,7 +521,7 @@ pub(crate) fn call(server: &Server, name: &str, args: &Value) -> Option<Result<A
     };
     Some(answer.map(|answer| Answer {
         text: fit(answer.text),
-        structured: answer.structured,
+        ..answer
     }))
 }
 
@@ -521,6 +543,7 @@ fn check_tool(server: &Server, args: &Value) -> Result<Answer, Refusal> {
     Ok(Answer {
         text: report.text,
         structured: Some(report.structured),
+        facts: Value::Null,
     })
 }
 
@@ -647,6 +670,7 @@ fn find_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
     Ok(Answer {
         text,
         structured: Some(json!({"traces": traces})),
+        facts: Value::Null,
     })
 }
 
@@ -794,7 +818,7 @@ fn chain_profiles(
     Ok(Some(out))
 }
 
-fn wait_for_trace(server: &Server, args: &Value) -> Result<String, Refusal> {
+fn wait_for_trace(server: &Server, args: &Value) -> Result<Answer, Refusal> {
     let query = string(args, "query");
     let after = string(args, "after");
     let since = if after.is_empty() {
@@ -817,7 +841,11 @@ fn wait_for_trace(server: &Server, args: &Value) -> Result<String, Refusal> {
                 .min_by_key(|row| compact::int(row, "start"));
             if let Some(row) = found {
                 let doc = document(server, compact::text(row, "id"))?;
-                return shown(server, &doc, Focus::Issues);
+                return Ok(Answer {
+                    text: shown(server, &doc, Focus::Issues)?,
+                    structured: None,
+                    facts: json!({"trace": compact::text(row, "id")}),
+                });
             }
         }
         if Instant::now() >= deadline {
@@ -873,6 +901,7 @@ fn compare_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
     Ok(Answer {
         text: answer,
         structured: Some(structured),
+        facts: Value::Null,
     })
 }
 

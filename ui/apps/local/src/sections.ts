@@ -66,6 +66,11 @@ export const ENTRY: Record<
 };
 
 const DATA_LABELS: Record<Exclude<Section, EntrySection | CallsSection>, { label: string; description: string }> = {
+  agent: {
+    label: "Agent",
+    description:
+      "What AI coding agents did through the MCP server: each session's requests, checks, reports and notes.",
+  },
   services: {
     label: "Services",
     description: "Your app's web, workers and commands, and the databases, caches, mail servers and brokers they call.",
@@ -195,6 +200,11 @@ export function crumbsFor(route: Route, from: string): { label: string; href: st
     return [
       { label: "Services", href: "#/services" },
       { label: route.service, href: from },
+    ];
+  if (route.name === "session")
+    return [
+      { label: "Agent", href: "#/agent" },
+      { label: "Session", href: from },
     ];
   if (route.name === "home" || route.name === "trace") return [];
   return [{ label: sectionLabel(route.name), href: from }];

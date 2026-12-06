@@ -1,4 +1,5 @@
 import {
+  AgentMark,
   AliasChip,
   AppChip,
   ago,
@@ -74,6 +75,7 @@ function TraceName({ trace }: { trace: TraceSummary }) {
         name={trace.name}
       />
       <SourceText kind={trace.kind} text={operation ?? sourceText(trace.kind, trace.path ?? null, trace.name)} />
+      {trace.agent ? <AgentMark /> : null}
     </span>
   );
 }
@@ -198,6 +200,7 @@ export function TracesTable({
   selectedId,
   hrefFor,
   newIds,
+  header = true,
 }: {
   table: string;
   items: readonly TraceSummary[];
@@ -206,9 +209,11 @@ export function TracesTable({
   hrefFor: (id: string) => string;
   /** Rows that just arrived: highlighted for a moment. */
   newIds?: ReadonlySet<string> | undefined;
+  /** The column titles; off for a few rows under what says what they are (an agent's step). */
+  header?: boolean | undefined;
 }) {
   return (
-    <DataTable table={table} columns={traceColumns(items)}>
+    <DataTable table={table} columns={traceColumns(items)} header={header} stickyHeader={header}>
       {({ cells }) =>
         items.map((trace) => (
           <Tr

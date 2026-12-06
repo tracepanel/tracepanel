@@ -1,5 +1,7 @@
 import { type RowCounts, withChain } from "./lib/chainCounts";
 import type {
+  AgentSession,
+  AgentSessionDetail,
   App,
   AwsCall,
   AwsOperation,
@@ -135,6 +137,12 @@ export interface DataSource {
   /** One issue; with `q` (since:, until:), its series and requests within that period. */
   getIssue(fingerprint: string, q?: string): Promise<IssueDetail | null>;
   searchSpec(): Promise<SearchSpec>;
+  /** The AI coding agents' sessions, the latest active first. Optional: a source without them has no Agent page. */
+  listAgentSessions?: () => Promise<AgentSession[]>;
+  /** One session with its calls, oldest first; null when there is none. */
+  getAgentSession?: (id: string) => Promise<AgentSessionDetail | null>;
+  /** Where a file a session's report wrote opens (`reports/<folder>/<file>`). */
+  agentFileUrl?: (path: string) => string;
   /** Delete everything stored; resolves to how many traces. Optional: a source may not offer it. */
   clearStore?: () => Promise<number>;
   /**
@@ -374,6 +382,15 @@ export function httpSource(base: string | URL): DataSource {
     },
     async related(traceId) {
       return (await getJson<Related>(url(`traces/${traceId}/related`))) ?? NO_RELATED;
+    },
+    async listAgentSessions() {
+      return (await getJson<{ sessions: AgentSession[] }>(url("agent/sessions")))?.sessions ?? [];
+    },
+    getAgentSession(id) {
+      return getJson<AgentSessionDetail>(url(`agent/sessions/${encodeURIComponent(id)}`));
+    },
+    agentFileUrl(path) {
+      return url(`agent/files/${path.split("/").map(encodeURIComponent).join("/")}`).href;
     },
     async chain(traceId) {
       return (await getJson<Chain>(url(`traces/${traceId}/chain`))) ?? { traces: [], issues: [], capped: false };
