@@ -1,6 +1,7 @@
--- tracepanel's local store: one SQLite file per format version, written by the project's tracepanel-agent alone. The
--- trace's doc is what was received; every other table is derived from it (crates/store-local/src/write.rs).
--- version: 24
+-- tracepanel's local store: one SQLite file per format version, written by the project's tracepanel-agent. The
+-- trace's doc is what was received; every other table is derived from it (crates/store-local/src/write.rs), but the
+-- agent_* tables and notes, which the MCP server writes (crates/store-local/src/agent.rs).
+-- version: 25
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS traces (
     id TEXT PRIMARY KEY,
@@ -218,3 +219,47 @@ CREATE INDEX IF NOT EXISTS task_runs_trace ON task_runs (trace_id);
 CREATE TABLE IF NOT EXISTS task_workflow (trace_id TEXT NOT NULL, role TEXT NOT NULL, value TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS task_workflow_value ON task_workflow (value, role);
 CREATE INDEX IF NOT EXISTS task_workflow_trace ON task_workflow (trace_id);
+-- What AI coding agents did through the MCP server: a session per connection (a stdio process, an HTTP session), the
+-- client that opened it (`client`, `client_version`: its clientInfo), its project (the store's directory's parent).
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    id TEXT PRIMARY KEY,
+    client TEXT NOT NULL,
+    client_version TEXT NOT NULL,
+    transport TEXT NOT NULL,
+    project TEXT NOT NULL,
+    started INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS agent_sessions_seen ON agent_sessions (last_seen DESC);
+-- Each tool call of a session: its arguments as shown (`args`, JSON, no values unless the server shows them), whether
+-- it answered (`ok`, 0 for a refusal), its verdict (check's PASS or FAIL), a line that sums it up, what the console
+-- draws of it (`detail`, JSON: a check's rules, a report's numbers and files, a request's status) and the traces it
+-- named (`traces`, a JSON array of ids, kept after they rotate out).
+CREATE TABLE IF NOT EXISTS agent_calls (
+    id INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    time INTEGER NOT NULL,
+    duration INTEGER NOT NULL,
+    tool TEXT NOT NULL,
+    args TEXT NOT NULL,
+    ok INTEGER NOT NULL,
+    verdict TEXT,
+    summary TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    traces TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS agent_calls_session ON agent_calls (session_id, time);
+-- The traces a session named, by role: 'made' (its request), 'read' (any other tool's): `by:agent`, `session:`.
+CREATE TABLE IF NOT EXISTS agent_traces (trace_id TEXT NOT NULL, session_id TEXT NOT NULL, role TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS agent_traces_trace ON agent_traces (trace_id, role);
+CREATE INDEX IF NOT EXISTS agent_traces_session ON agent_traces (session_id);
+-- Notes on a trace: what an agent said of it (`annotate`, `report` on the after trace), shown on the trace.
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY,
+    trace_id TEXT NOT NULL,
+    session_id TEXT,
+    time INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    text TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS notes_trace ON notes (trace_id);

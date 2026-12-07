@@ -35,6 +35,8 @@ export interface TraceLinks {
   logs?: ((traceId: string, filters?: string) => string) | undefined;
   /** The page of the app that recorded it (service.name): its settings and versions. */
   app?: ((service: string) => string) | undefined;
+  /** An AI coding agent's session on the Agent page: the one a note on the trace came from. */
+  session?: ((id: string) => string) | undefined;
   /** Open them in a new tab: the panel lives inside someone's page, the console does not. */
   newTab?: boolean | undefined;
   /**

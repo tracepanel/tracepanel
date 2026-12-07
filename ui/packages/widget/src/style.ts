@@ -145,5 +145,26 @@ export const STYLE = `
   /* While dragging, the size follows the pointer: no transition (these selectors outrank the dock rules). */
   :host .panel[data-resizing], :host .panel[data-resizing][data-open], :host .panel[data-resizing] ~ .badge,
   :host([data-dock="bottom"]) .panel[data-resizing][data-open] { transition: none; }
+  /* The edge is dragged by touch too: the page doesn't scroll under the finger. */
+  .resize { touch-action: none; }
+  /* A touch screen: docked at the bottom, a tab on the panel's top edge says it is dragged from there, and the finger
+     gets room to take it. */
+  @media (pointer: coarse) {
+    :host([data-dock="bottom"]) .resize { top: -18px; height: 24px; }
+    :host([data-dock="bottom"]) .resize::after { top: 17px; }
+    :host([data-dock="bottom"]) .resize::before {
+      content: ""; position: absolute; left: 50%; top: 4px; width: 48px; height: 14px; margin-left: -24px;
+      border: 1px solid var(--tp-float-edge); border-bottom: 0; border-radius: 8px 8px 0 0; box-sizing: border-box;
+      background: var(--tp-panel) linear-gradient(var(--tp-float-border-hover), var(--tp-float-border-hover)) center 5px / 20px 3px no-repeat;
+    }
+  }
+  /* A phone: the panel spans its bottom, at least half the screen and never all of it (the page stays in sight, the
+     pill above it closes the panel); the pill keeps the request and its numbers, not the framework's label. */
+  @media (max-width: 640px) {
+    :host([data-dock="bottom"]) .panel { height: min(max(var(--tracepanel-height, 360px), 55dvh), calc(100dvh - 72px)); }
+    :host([data-dock="bottom"]) .panel[data-open] ~ .badge { bottom: calc(min(max(var(--tracepanel-height, 360px), 55dvh), calc(100dvh - 72px)) + 12px); }
+    .runtime, .seg.page, .seg.tasks { display: none; }
+    .name { max-width: 34vw; }
+  }
   @media (prefers-reduced-motion: reduce) { .panel, .badge, .resize::after { transition: none; } .name[data-pulse] { animation: none; } .running { animation: none; } }
 `;

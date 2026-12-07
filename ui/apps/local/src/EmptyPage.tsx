@@ -26,7 +26,7 @@ export function EmptyPage({
   return (
     <main className="flex min-h-0 min-w-0 flex-col bg-background">
       <PageHeader title={title} description={description} />
-      <section className="grid flex-1 place-items-center px-10" aria-label={title}>
+      <section className="grid flex-1 place-items-center px-10 max-sm:px-4" aria-label={title}>
         <Empty title={empty} icon={Icon} page={true}>
           {children}
         </Empty>
@@ -44,7 +44,7 @@ export function PageShell({ title, description }: { title: string; description: 
   return (
     <main className="flex min-h-0 min-w-0 flex-col bg-background">
       <PageHeader title={title} description={description} />
-      <div className="grid gap-4 px-10 pt-[1.375rem]" role="status" aria-busy="true">
+      <div className="grid gap-4 px-10 max-sm:px-4 pt-[1.375rem]" role="status" aria-busy="true">
         <span className="sr-only">Loading</span>
         <Skeleton width="100%" height="2.625rem" className="rounded-lg" />
         <div className="flex gap-2.5">

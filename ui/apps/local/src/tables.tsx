@@ -1,4 +1,5 @@
 import {
+  AgentMark,
   AliasChip,
   AppChip,
   ago,
@@ -53,7 +54,7 @@ import { systemOfPage } from "@tracepanel/ui/lib/systems";
 import { cn } from "@tracepanel/ui/lib/utils";
 import { ArrowRightIcon, ChevronRightIcon, Columns3Icon, ListFilterIcon } from "lucide-react";
 import { Fragment, type ReactNode, useEffect, useState } from "react";
-import { useServiceCapability } from "./hooks";
+import { useMedia, useServiceCapability } from "./hooks";
 import { currentPeriod, endpointGroup, go, groupRoute, href, issueRoute, traceHref, withPeriod } from "./routes";
 import { useRuntimeOf, useScope } from "./scope";
 import { graphqlOperation, requestPath, taskSystem } from "./sections";
@@ -74,6 +75,7 @@ function TraceName({ trace }: { trace: TraceSummary }) {
         name={trace.name}
       />
       <SourceText kind={trace.kind} text={operation ?? sourceText(trace.kind, trace.path ?? null, trace.name)} />
+      {trace.agent ? <AgentMark /> : null}
     </span>
   );
 }
@@ -95,6 +97,8 @@ const TRACE_COLUMNS: DataColumn<TraceSummary>[] = [
     label: "Status",
     width: 6.5,
     num: true,
+    // Last of the ones that go for room: a failed row's edge says it too, and the time says more on a phone.
+    drop: 0.5,
     cell: (trace) => <TraceStatus trace={trace} />,
   },
   {
@@ -154,14 +158,15 @@ function TraceApp({ service }: { service: string }) {
  * scale of the typical longest listed (the 90th percentile: one far longer doesn't flatten the rest, it reaches the
  * end), as the panel's records have theirs.
  */
-function traceColumns(items: readonly TraceSummary[]): DataColumn<TraceSummary>[] {
+function traceColumns(items: readonly TraceSummary[], wide: boolean): DataColumn<TraceSummary>[] {
   const times = items.map((trace) => trace.duration).sort((a, b) => a - b);
   const longest = Math.max(1, times[Math.floor((times.length - 1) * 0.9)] ?? 1);
   // A task's state ("● failure") is longer than a request's status ("● 200"): its column as wide as it takes.
   const states = items.some((trace) => trace.task_state);
   const columns = TRACE_COLUMNS.map((column) => {
     if (column.id === "duration") {
-      return { ...column, width: 8.5, cell: (trace: TraceSummary) => <TraceTime trace={trace} longest={longest} /> };
+      const width = wide ? 8.5 : (column.width ?? 6.75);
+      return { ...column, width, cell: (trace: TraceSummary) => <TraceTime trace={trace} longest={longest} /> };
     }
     return column.id === "status" && states ? { ...column, width: 8 } : column;
   });
@@ -198,6 +203,7 @@ export function TracesTable({
   selectedId,
   hrefFor,
   newIds,
+  header = true,
 }: {
   table: string;
   items: readonly TraceSummary[];
@@ -206,9 +212,13 @@ export function TracesTable({
   hrefFor: (id: string) => string;
   /** Rows that just arrived: highlighted for a moment. */
   newIds?: ReadonlySet<string> | undefined;
+  /** The column titles; off for a few rows under what says what they are (an agent's step). */
+  header?: boolean | undefined;
 }) {
+  // A phone: no room for the bars (app.css hides them below 1100px), the column is the time's alone.
+  const wide = !useMedia("(max-width: 40rem)");
   return (
-    <DataTable table={table} columns={traceColumns(items)}>
+    <DataTable table={table} columns={traceColumns(items, wide)} header={header} stickyHeader={header}>
       {({ cells }) =>
         items.map((trace) => (
           <Tr

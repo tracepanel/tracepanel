@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tracepanel_store_local::{
-    Chain, ReadError, Selection, call_summary, chain_issues, log_summary, no_remote, search,
+    Chain, Member, ReadError, Selection, call_summary, chain_issues, log_summary, search,
 };
 
 const SEARCH: &str = "Search: free text and filters, e.g. `route:/api/* status>=500`, `has:n+1 duration>200ms`, \
@@ -223,6 +223,18 @@ pub(crate) fn list() -> Value {
             }),
             vec!["before", "after"],
         ),
+        (
+            "annotate",
+            "Note on a trace",
+            "A short note on a trace for the user: what was changed and why, e.g. `N+1 removed with \
+             select_related(), commit abc123`. The console and the panel show it on the trace, and the console's \
+             Agent page on this session's timeline. report notes its summary on the after trace by itself.",
+            json!({
+                "trace": {"type": "string", "description": "The trace's id."},
+                "text": {"type": "string", "maxLength": 500, "description": "The note: a line or two."},
+            }),
+            vec!["trace", "text"],
+        ),
     ];
     Value::Array(
         tools
@@ -255,8 +267,8 @@ fn annotations(name: &str) -> Value {
         "baseline_save" => json!({
             "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false,
         }),
-        // Writes its files under .tracepanel/reports, a new folder each time.
-        "report" => json!({
+        // Writes its files under .tracepanel/reports, a new folder each time; annotate a note in the store.
+        "report" | "annotate" => json!({
             "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false,
         }),
         _ => json!({"readOnlyHint": true, "openWorldHint": false}),
@@ -473,6 +485,9 @@ pub(crate) fn required(args: &Value, key: &str) -> Result<String, Refusal> {
 pub(crate) struct Answer {
     pub(crate) text: String,
     pub(crate) structured: Option<Value>,
+    /// What the session's record of the call needs that the answer doesn't say as JSON (the trace a request or a
+    /// wait found), never sent to the client.
+    pub(crate) facts: Value,
 }
 
 impl From<String> for Answer {
@@ -480,25 +495,33 @@ impl From<String> for Answer {
         Self {
             text,
             structured: None,
+            facts: Value::Null,
         }
     }
 }
 
-/// A known tool's answer; `None` for a tool that isn't one.
-pub(crate) fn call(server: &Server, name: &str, args: &Value) -> Option<Result<Answer, Refusal>> {
+/// A known tool's answer; `None` for a tool that isn't one. `session`: the session the call is of, for `annotate`.
+pub(crate) fn call(
+    server: &Server,
+    name: &str,
+    args: &Value,
+    session: Option<&str>,
+) -> Option<Result<Answer, Refusal>> {
+    let started = Instant::now();
     let answer = match name {
         "find_traces" => find_traces(server, args),
         "get_trace" => get_trace(server, args).map(Answer::from),
         "get_profile" => get_profile(server, args).map(Answer::from),
-        "wait_for_trace" => wait_for_trace(server, args).map(Answer::from),
+        "wait_for_trace" => wait_for_trace(server, args),
         "compare_traces" => compare_traces(server, args),
         "list_issues" => list_issues(server, args).map(Answer::from),
         "get_issue" => get_issue(server, args).map(Answer::from),
         "list_endpoints" => list_endpoints(server, args).map(Answer::from),
         "list_calls" => list_calls(server, args).map(Answer::from),
         "search_logs" => search_logs(server, args).map(Answer::from),
-        "request" => crate::request::request(server, args, false).map(Answer::from),
-        "request_write" => crate::request::request(server, args, true).map(Answer::from),
+        "request" => crate::request::request(server, args, false),
+        "request_write" => crate::request::request(server, args, true),
+        "annotate" => crate::session::annotate(server, args, session),
         "check" => check_tool(server, args),
         "report" => crate::report::report(server, args),
         "baseline_save" => check::save_baseline(&server.dir, &string(args, "query"))
@@ -507,9 +530,35 @@ pub(crate) fn call(server: &Server, name: &str, args: &Value) -> Option<Result<A
         _ => return None,
     };
     Some(answer.map(|answer| Answer {
-        text: fit(answer.text),
-        structured: answer.structured,
+        text: with_silent(fit(answer.text), &server.silent_since(started)),
+        ..answer
     }))
+}
+
+/// The answer saying which other projects' agents didn't answer in time, their traces left out of the chain: before
+/// its console link, which ends it.
+fn with_silent(mut answer: String, silent: &[(String, String)]) -> String {
+    if silent.is_empty() {
+        return answer;
+    }
+    let agents: Vec<String> = silent
+        .iter()
+        .map(|(project, console)| format!("{project} ({console})"))
+        .collect();
+    let note = format!(
+        "\nnote: the agent of {} didn't answer in time: its traces down the chain are left out",
+        agents.join(", ")
+    );
+    let at = answer.rfind("\n\nconsole").unwrap_or(answer.len());
+    answer.insert_str(at, &note);
+    answer
+}
+
+/// The console of the project another project's trace in a chain is in: its agent's, as the console links it. None
+/// for this project's traces.
+fn neighbour_console(member: &Member) -> Option<Console> {
+    let console = member.row.as_ref()?["console"].as_str()?.to_owned();
+    Some(Console(Some(console)))
 }
 
 fn check_tool(server: &Server, args: &Value) -> Result<Answer, Refusal> {
@@ -529,6 +578,7 @@ fn check_tool(server: &Server, args: &Value) -> Result<Answer, Refusal> {
     Ok(Answer {
         text: report.text,
         structured: Some(report.structured),
+        facts: Value::Null,
     })
 }
 
@@ -665,6 +715,7 @@ fn find_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
     Ok(Answer {
         text,
         structured: Some(json!({"traces": traces, "console": list})),
+        facts: Value::Null,
     })
 }
 
@@ -689,9 +740,7 @@ fn shown(server: &Server, doc: &Value, focus: Focus) -> Result<String, Refusal> 
         search::now_us(),
         &|id| document(server, id).ok(),
     );
-    let chain = server
-        .reader
-        .chain(compact::text(doc, "id"), true, &no_remote)?;
+    let chain = server.chain(compact::text(doc, "id"), true)?;
     if let Some(chain) = &chain {
         if let Some(section) = chain_section(chain, compact::text(doc, "id")) {
             answer.push_str(&format!("\n\n{section}"));
@@ -781,7 +830,7 @@ fn chain_profiles(
     kind: Kind,
     top: usize,
 ) -> Result<Option<String>, Refusal> {
-    let Some(chain) = server.reader.chain(id, true, &no_remote)? else {
+    let Some(chain) = server.chain(id, true)? else {
         return Ok(None);
     };
     let apps = profiled_chain(&chain, kind);
@@ -807,12 +856,23 @@ fn chain_profiles(
         } else {
             compact::trace_head(docs[0])
         };
-        out.push_str(&format!("\n\n{app} · {what} · {}\n{body}", ids.join(", ")));
+        out.push_str(&format!("\n\n{app} · {what} · {}", ids.join(", ")));
+        // Another project's: its profile is in that project's console.
+        let link = chain
+            .members
+            .iter()
+            .find(|member| member.id() == ids[0])
+            .and_then(neighbour_console)
+            .and_then(|console| console.profile(ids[0], kind == Kind::Memory));
+        if let Some(link) = link {
+            out.push_str(&format!(" · in its project's console: {link}"));
+        }
+        out.push_str(&format!("\n{body}"));
     }
     Ok(Some(out))
 }
 
-fn wait_for_trace(server: &Server, args: &Value) -> Result<String, Refusal> {
+fn wait_for_trace(server: &Server, args: &Value) -> Result<Answer, Refusal> {
     let query = string(args, "query");
     let after = string(args, "after");
     let since = if after.is_empty() {
@@ -835,7 +895,11 @@ fn wait_for_trace(server: &Server, args: &Value) -> Result<String, Refusal> {
                 .min_by_key(|row| compact::int(row, "start"));
             if let Some(row) = found {
                 let doc = document(server, compact::text(row, "id"))?;
-                return shown(server, &doc, Focus::Issues);
+                return Ok(Answer {
+                    text: shown(server, &doc, Focus::Issues)?,
+                    structured: None,
+                    facts: json!({"trace": compact::text(row, "id")}),
+                });
             }
         }
         if Instant::now() >= deadline {
@@ -865,7 +929,7 @@ fn compare_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
         if chains.contains(&format!("get_profile id:{id}")) {
             continue;
         }
-        let chain = server.reader.chain(id, true, &no_remote)?;
+        let chain = server.chain(id, true)?;
         if chain.is_some_and(|chain| !profiled_chain(&chain, Kind::Cpu).is_empty()) {
             chains.push(format!("get_profile id:{id}"));
         }
@@ -896,6 +960,7 @@ fn compare_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
     Ok(Answer {
         text: answer,
         structured: Some(structured),
+        facts: Value::Null,
     })
 }
 
@@ -1042,8 +1107,7 @@ fn flag(args: &Value, key: &str, default: bool) -> bool {
 fn scope_args(server: &Server, args: &Value) -> Result<(String, Chain, Selection), Refusal> {
     let id = string(args, "trace");
     let chain = server
-        .reader
-        .chain(&id, flag(args, "chain", true), &no_remote)?
+        .chain(&id, flag(args, "chain", true))?
         .ok_or_else(|| Refusal(format!("No trace {id}: find_traces lists the recent ones.")))?;
     let selection = Selection {
         targets: string(args, "span")
@@ -1183,11 +1247,19 @@ fn chain_section(chain: &Chain, id: &str) -> Option<String> {
                     ))
         })
         .collect();
+    let listed = chain.members.len() - 1;
+    // A limit left some out: the counts below are of the first ones.
+    let cut = if chain.left_out > 0 {
+        format!(", the first {listed} of {}", listed + chain.left_out)
+    } else {
+        String::new()
+    };
     let mut out = format!(
-        "chain: {} down its calls ({}); logs → search_logs trace:{id}",
-        compact::count(chain.members.len() as i64 - 1, "trace", "traces"),
+        "chain: {} down its calls ({}){cut}; logs → search_logs trace:{id}",
+        compact::count(listed as i64, "trace", "traces"),
         apps.join(", ")
     );
+    out.push_str(&neighbours_lines(chain));
     let profiled = profiled_chain(chain, Kind::Cpu);
     if !profiled.is_empty() {
         let traces: usize = profiled.iter().map(|(_, docs)| docs.len()).sum();
@@ -1205,6 +1277,12 @@ fn chain_section(chain: &Chain, id: &str) -> Option<String> {
             compact::text(&issue, "title"),
             compact::text(&issue, "hint"),
         ));
+        if !cut.is_empty() {
+            out.push_str(&format!(
+                "\n  counted in the first {listed} traces of {}: there are more",
+                listed + chain.left_out
+            ));
+        }
     }
     if !loud.is_empty() {
         let dumps = if loud.iter().any(compact::is_dump) {
@@ -1221,6 +1299,45 @@ fn chain_section(chain: &Chain, id: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// How many of another project's traces in a chain are named, each with its link into that project's console.
+const NEIGHBOUR_TRACES: usize = 3;
+
+/// The traces of a chain that other projects' agents hold, by project: how many, the first few with their link into
+/// that project's console. Empty when the chain stays in this project.
+fn neighbours_lines(chain: &Chain) -> String {
+    let mut projects: Vec<(&str, Vec<&Member>)> = Vec::new();
+    for member in &chain.members[1..] {
+        let Some(project) = member.project.as_deref() else {
+            continue;
+        };
+        match projects.iter_mut().find(|(each, _)| *each == project) {
+            Some((_, members)) => members.push(member),
+            None => projects.push((project, vec![member])),
+        }
+    }
+    let mut out = String::new();
+    for (project, members) in projects {
+        out.push_str(&format!(
+            "\nin project {project}, from its agent: {}",
+            compact::count(members.len() as i64, "trace", "traces")
+        ));
+        for member in members.iter().take(NEIGHBOUR_TRACES) {
+            let link = neighbour_console(member)
+                .and_then(|console| console.trace(member.id(), None, None))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "\n  {}  {} → {link}",
+                member.id(),
+                compact::trace_head(&member.doc)
+            ));
+        }
+        if members.len() > NEIGHBOUR_TRACES {
+            out.push_str(&format!("\n  … {} more", members.len() - NEIGHBOUR_TRACES));
+        }
+    }
+    out
 }
 
 /// The kinds of span that call another service, which answers with a trace when it records them.
@@ -1324,4 +1441,52 @@ fn untraced_section(chain: &Chain, now: i64) -> Option<String> {
         out.push_str(&format!("\n  {host}: {calls}, as {}", names[0]));
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracepanel_store_local::Member;
+
+    fn member(id: &str, project: Option<&str>) -> Member {
+        Member {
+            doc: json!({"id": id, "kind": "http", "name": "GET /authors/1", "start": 0, "duration": 1000,
+                        "status": "ok", "attrs": {"service.name": "api"}, "spans": [], "logs": []}),
+            parent: project.map(|_| 0),
+            via: project.map(|_| "CALL".to_owned()),
+            level: usize::from(project.is_some()),
+            shift: 0,
+            project: project.map(str::to_owned),
+            row: None,
+        }
+    }
+
+    #[test]
+    fn a_cut_chain_says_how_many_it_holds_of_how_many() {
+        let mut chain = Chain {
+            members: vec![
+                member("ROOT", None),
+                member("API1", Some("api")),
+                member("API2", Some("api")),
+            ],
+            capped: true,
+            left_out: 3,
+        };
+
+        let cut = chain_section(&chain, "ROOT").unwrap();
+        chain.left_out = 0;
+        chain.capped = false;
+        let whole = chain_section(&chain, "ROOT").unwrap();
+
+        assert_eq!(
+            cut.lines().next(),
+            Some(
+                "chain: 2 traces down its calls (api), the first 2 of 5; logs → search_logs trace:ROOT"
+            )
+        );
+        assert_eq!(
+            whole.lines().next(),
+            Some("chain: 2 traces down its calls (api); logs → search_logs trace:ROOT")
+        );
+    }
 }

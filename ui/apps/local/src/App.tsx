@@ -41,7 +41,7 @@ import { exploreFor } from "./explore";
 import { useTabHistory } from "./hooks";
 import { forgetUnless, restoringFor, setCurrentView, useBackStep } from "./panelBack";
 import { useChainOpen, useKnownApps, useRowChains, useTabRows } from "./panelChains";
-import { type Dock, tellWidget, useDock, useSplit } from "./panelLayout";
+import { type Dock, tellWidget, useDock, useLaidOut, useSplit } from "./panelLayout";
 import {
   BackTo,
   DockButton,
@@ -232,12 +232,14 @@ function PanelActions({
   explore,
   traceId,
   dock,
+  dockable,
 }: {
   user: ReactNode;
   consoleAt: () => string;
   explore: ReactNode;
   traceId: string | null;
   dock: Dock;
+  dockable: boolean;
 }) {
   return (
     <>
@@ -266,7 +268,7 @@ function PanelActions({
       {explore}
       <ShareAction traceId={traceId} source={source} compact={true} />
       <ThemeToggle compact={true} />
-      <DockButton dock={dock} />
+      {dockable ? <DockButton dock={dock} /> : null}
       <Hint title="Close" keys="Esc">
         <button type="button" className="icon-button" aria-label="Close" onClick={() => tellWidget("tracepanel:close")}>
           <CloseIcon />
@@ -828,7 +830,8 @@ function PanelApp({ route }: { route: Route }) {
   // A linked trace opened from another view: the way back to it, as it was.
   const back = useBackStep(selectedId);
 
-  const dock = useDock();
+  const docked = useDock();
+  const dock = useLaidOut(docked);
   const split = useSplit(dock);
   const [follow, setFollow] = useState(readFollow);
   const sliced = usePanelSlice(selectedId, route);
@@ -890,7 +893,15 @@ function PanelApp({ route }: { route: Route }) {
         ),
         toolbar: <BackTo view={back} rows={listed} bare={false} />,
         actions: (explore) => (
-          <PanelActions user={switchUser} consoleAt={consoleAt} explore={explore} traceId={selectedId} dock={dock} />
+          <PanelActions
+            user={switchUser}
+            consoleAt={consoleAt}
+            explore={explore}
+            traceId={selectedId}
+            dock={docked}
+            // A phone has one place for the panel: across its bottom.
+            dockable={docked === dock}
+          />
         ),
       }}
       clear={{ open: clearing, onOpenChange: setClearing }}

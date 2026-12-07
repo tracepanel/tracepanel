@@ -3,6 +3,7 @@
 //! The console's API (`schema/openapi.yaml`), read from the store. EXPLAIN and switching users need the app's
 //! framework: the app serves them itself and forwards the rest here (Django's `/__tracepanel__/`).
 
+pub mod access;
 mod explain;
 mod explainable;
 mod fresh;
@@ -22,9 +23,9 @@ use rust_embed::Embed;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tracepanel_protocol::{Activity, Batch, Sink, Thresholds};
+use tracepanel_protocol::{Activity, Batch, Sink, Thresholds, browsers};
 use tracepanel_store_local::{
-    Chain, ReadError, Reader, Selection, Served, ServedCalls, call_summary, chain_issues,
+    Chain, Neighbours, ReadError, Reader, Selection, ServedCalls, call_summary, chain_issues,
     log_summary,
 };
 
@@ -90,6 +91,9 @@ pub fn router(reader: Reader, activity: Activity) -> Router {
         .route("/api/jobs", get(jobs))
         .route("/api/rpc", get(rpcs))
         .route("/api/pages", get(pages))
+        .route("/api/agent/sessions", get(agent_sessions))
+        .route("/api/agent/sessions/{id}", get(agent_session))
+        .route("/api/agent/files/{*path}", get(agent_file))
         .route("/api/traces/summary", get(summary))
         .route("/api/traces/overview", get(overview))
         .route("/api/{*rest}", any(unknown))
@@ -113,7 +117,9 @@ async fn local_pages(request: axum::extract::Request, next: axum::middleware::Ne
     let origin = request.headers().get(header::ORIGIN).cloned();
     let read = request.method() == Method::GET;
     let mut response = next.run(request).await;
-    if let Some(origin) = origin.filter(|origin| read && is_local(origin.to_str().unwrap_or(""))) {
+    if let Some(origin) =
+        origin.filter(|origin| read && browsers::local_origin(origin.to_str().unwrap_or("")))
+    {
         response
             .headers_mut()
             .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
@@ -122,23 +128,6 @@ async fn local_pages(request: axum::extract::Request, next: axum::middleware::Ne
             .append(header::VARY, HeaderValue::from_static("Origin"));
     }
     response
-}
-
-fn is_local(origin: &str) -> bool {
-    let Some(rest) = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-    else {
-        return false;
-    };
-    let host = rest.rsplit_once(':').map_or(rest, |(host, port)| {
-        if port.chars().all(|c| c.is_ascii_digit()) {
-            host
-        } else {
-            rest
-        }
-    });
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]") || host.ends_with(".localhost")
 }
 
 async fn touch(
@@ -150,17 +139,78 @@ async fn touch(
     next.run(request).await
 }
 
+/// Serves the console on `listener`: its API and UI, with `sink` a page's browser traces, and with `mcp` the MCP server
+/// (`/mcp`), which a call in use keeps the agent running for too. Each request knows its client's address
+/// (`ConnectInfo`): other machines only with the agent's token, `/mcp` only when told to. `names`: the host names it
+/// was told to serve on (`--serve NAME:PORT`), which a browser may send as `Host` besides those of this machine
+/// (`tracepanel_protocol::browsers`).
 pub async fn serve_on(
     listener: tokio::net::TcpListener,
     reader: Reader,
     activity: Activity,
     sink: Option<Sink>,
+    mcp: Option<Router>,
+    names: Vec<String>,
 ) -> std::io::Result<()> {
-    let app = match sink {
-        Some(sink) => router(reader, activity).merge(ingest(sink)),
-        None => router(reader, activity),
-    };
+    let access = activity.access.clone();
+    let mut app = router(reader, activity.clone());
+    if let Some(sink) = sink {
+        app = app.merge(ingest(sink));
+    }
+    if let Some(mcp) = mcp {
+        app = app.merge(mcp.layer(axum::middleware::from_fn_with_state(activity, touch)));
+    }
+    // What browsers' pages may ask, then (outside it, first) other machines only with the token: the page's browser
+    // traces (`/api/ingest`) and `/mcp` too. A caller the token let in skips the Host check: it names this machine
+    // as it reaches it.
+    let app = browsers_only(app, names);
+    let app = access::guarded(app, access, listener.local_addr()?.port());
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     axum::serve(listener, app).await
+}
+
+/// `router` refusing what DNS rebinding and other sites' pages send (`tracepanel_protocol::browsers`), with a 403
+/// that says why: JSON under `/api/`, text elsewhere.
+pub fn browsers_only(router: Router, names: Vec<String>) -> Router {
+    router.layer(axum::middleware::from_fn_with_state(
+        Arc::new(names),
+        check_browser,
+    ))
+}
+
+async fn check_browser(
+    State(names): State<Arc<Vec<String>>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if request.extensions().get::<access::WithToken>().is_some() {
+        return next.run(request).await;
+    }
+    let headers = request.headers();
+    let text = |name: &str| {
+        headers
+            .get(name)
+            .map(|value| value.to_str().unwrap_or("\u{0}"))
+    };
+    let path = request.uri().path();
+    let asked = browsers::Request {
+        method: request.method().as_str(),
+        path,
+        host: text("host"),
+        origin: text("origin"),
+        fetch_site: text("sec-fetch-site"),
+        content_type: text("content-type"),
+        via_app: headers.contains_key(VIA_APP),
+    };
+    let Err(refused) = browsers::check(&asked, &names) else {
+        return next.run(request).await;
+    };
+    let reason = refused.reason();
+    if path.starts_with("/api/") {
+        json_response(StatusCode::FORBIDDEN, json!({"error": reason}).to_string())
+    } else {
+        (StatusCode::FORBIDDEN, reason).into_response()
+    }
 }
 
 fn json_response(status: StatusCode, body: String) -> Response {
@@ -360,35 +410,9 @@ async fn related(State(reader): State<Shared>, Path(id): Path<String>) -> Respon
 /// span, the trace, the project). Blocking: asks the other agents on this machine.
 fn served_by_neighbours(reader: &Reader, id: &str) -> ServedCalls {
     match IDENTITY.get() {
-        Some((_, console)) => neighbours_served(reader, id, console),
+        Some((_, console)) => neighbors::Asking::except_console(console).served(reader, id),
         None => Ok(Vec::new()),
     }
-}
-
-/// The calls of trace `id` other projects' agents answered: their consoles asked, all but `console` (this agent's).
-fn neighbours_served(reader: &Reader, id: &str, console: &str) -> ServedCalls {
-    let unanswered = reader.unanswered_calls(id)?;
-    if unanswered.is_empty() {
-        return Ok(Vec::new());
-    }
-    let neighbours = neighbors::neighbours(console);
-    Ok(unanswered
-        .iter()
-        .filter_map(|(w3c_trace, w3c_span, span)| {
-            neighbours.iter().find_map(|neighbour| {
-                let mut found = neighbors::ask(neighbour, w3c_trace, w3c_span)?;
-                let doc = found.as_object_mut()?.remove("detail")?;
-                let project = found["project"].as_str().unwrap_or_default().to_owned();
-                found["span_id"] = Value::from(span.clone());
-                Some(Served {
-                    via: span.clone(),
-                    doc,
-                    project,
-                    row: found,
-                })
-            })
-        })
-        .collect())
 }
 
 /// The scope asked for: `scope=trace` the trace alone, else (`chain`, the default) with the traces down its calls;
@@ -612,10 +636,10 @@ async fn snapshot_page(
         }
     };
     let values = asked["values"] == true;
-    let console = IDENTITY.get().map(|(_, console)| console.clone());
     let reader = reader.clone();
     let made = tokio::task::spawn_blocking(move || {
-        snapshot_file(&reader, &id, values, asked.get("plans"), console.as_deref())
+        let remote = |owner: &str| served_by_neighbours(&reader, owner);
+        snapshot_file(&reader, &id, values, asked.get("plans"), &remote)
     })
     .await;
     match made {
@@ -770,6 +794,64 @@ async fn issue_detail(State(reader): State<Shared>, Query(query): Params) -> Res
 async fn services(State(reader): State<Shared>, Query(query): Params) -> Response {
     let q = q(&query);
     answer(read(&reader, move |reader| reader.list_services(&q)).await)
+}
+
+/// The AI coding agents' sessions (the MCP server's), the latest active first.
+async fn agent_sessions(State(reader): State<Shared>, Query(query): Params) -> Response {
+    let limit = limit(&query);
+    answer(
+        read(&reader, move |reader| {
+            Ok(json!({"sessions": reader.agent_sessions(limit)?}))
+        })
+        .await,
+    )
+}
+
+/// One session: its calls oldest first, and the traces they named that are still stored.
+async fn agent_session(State(reader): State<Shared>, Path(id): Path<String>) -> Response {
+    let fits = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    if !fits {
+        return not_found();
+    }
+    found(read(&reader, move |reader| Ok(reader.agent_session(&id)?)).await)
+}
+
+/// A file a session's `report` wrote under the store's `reports/` (its Markdown, the traces' snapshot files), and
+/// nothing else of the disk.
+async fn agent_file(State(reader): State<Shared>, Path(path): Path<String>) -> Response {
+    let Some(reports) = reader.dir().map(|dir| dir.join("reports")) else {
+        return not_found();
+    };
+    let parts: Vec<&str> = path.split('/').collect();
+    let plain = parts.len() == 3
+        && parts[0] == "reports"
+        && parts[1..].iter().all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        });
+    if !plain {
+        return not_found();
+    }
+    let file = reports.join(parts[1]).join(parts[2]);
+    match tokio::task::spawn_blocking(move || std::fs::read(file)).await {
+        Ok(Ok(body)) => {
+            // Markdown reads in the browser as text, not as a download.
+            let kind = if path.ends_with(".md") {
+                "text/plain; charset=utf-8".to_owned()
+            } else {
+                content_type(&path)
+            };
+            (StatusCode::OK, [(header::CONTENT_TYPE, kind)], body).into_response()
+        }
+        _ => not_found(),
+    }
 }
 
 /// DELETE, not POST: another site can't send one without a CORS preflight, and the console never allows one.
@@ -1014,17 +1096,7 @@ async fn remote_calls(unanswered: Vec<(String, String, String)>) -> Vec<Value> {
     }
     let console = console.clone();
     tokio::task::spawn_blocking(move || {
-        let neighbours = neighbors::neighbours(&console);
-        unanswered
-            .iter()
-            .filter_map(|(w3c_trace, w3c_span, span)| {
-                neighbours.iter().find_map(|neighbour| {
-                    let mut found = neighbors::ask(neighbour, w3c_trace, w3c_span)?;
-                    found["span_id"] = Value::from(span.clone());
-                    Some(found)
-                })
-            })
-            .collect()
+        neighbors::Asking::except_console(&console).answers(&unanswered)
     })
     .await
     .unwrap_or_default()
@@ -1260,7 +1332,8 @@ fn content_type(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_type, is_local};
+    use super::content_type;
+    use tracepanel_protocol::browsers::local_origin as is_local;
 
     #[test]
     fn text_files_name_their_charset() {

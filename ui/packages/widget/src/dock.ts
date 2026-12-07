@@ -27,7 +27,10 @@ export function createDock({
 }): PanelDock {
   let width = DEFAULT_WIDTH;
   let height = DEFAULT_HEIGHT;
+  // Where it was put (what is kept), and where it is: on a phone always across the bottom, the right too narrow.
+  let chosen: Dock = "right";
   let dock: Dock = "right";
+  const phone = window.matchMedia("(max-width: 640px)");
 
   function setWidth(value: number): void {
     width = Math.round(Math.min(Math.max(value, MIN_WIDTH), window.innerWidth - 40));
@@ -55,7 +58,9 @@ export function createDock({
       room.remove();
       return;
     }
-    room.style.height = `${Math.min(height, window.innerHeight)}px`;
+    // As tall as it is drawn: on a phone its CSS keeps it to a share of the screen, whatever was dragged.
+    const drawn = phone.matches ? panel.offsetHeight || height : height;
+    room.style.height = `${Math.min(drawn, window.innerHeight)}px`;
     if (!room.isConnected) document.body.append(room);
     placeRoom();
   }
@@ -83,14 +88,16 @@ export function createDock({
   }
 
   function setDock(value: Dock): void {
-    dock = value;
-    host.dataset["dock"] = value;
-    tellDock(value);
+    chosen = value;
+    dock = phone.matches ? "bottom" : value;
+    host.dataset["dock"] = dock;
+    tellDock(dock);
     makeRoom();
   }
+  phone.addEventListener("change", () => setDock(chosen));
 
   function state(): PanelState {
-    return { open: panel.hasAttribute("data-open"), dock, width, height };
+    return { open: panel.hasAttribute("data-open"), dock: chosen, width, height };
   }
 
   // Window-level listeners (no pointer capture): the iframe ignores the pointer while resizing.
@@ -133,7 +140,7 @@ export function createDock({
       setHeight(saved.height ?? DEFAULT_HEIGHT);
       setDock(saved.dock);
     },
-    toggle: () => setDock(dock === "right" ? "bottom" : "right"),
+    toggle: () => setDock(chosen === "right" ? "bottom" : "right"),
     makeRoom,
   };
 }
