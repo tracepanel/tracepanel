@@ -70,14 +70,14 @@ fn parsed(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or(Value::Null)
 }
 
-/// What a session's list row adds up: its calls, the requests it made, its checks by verdict, its reports and notes,
-/// the calls refused.
+/// What a session's list row adds up: its calls, the requests it made, its checks by verdict, its reports and notes
+/// (`annotate`'s, and the one each report leaves on its after trace), the calls refused.
 const COUNTS: &str = "SELECT count(*), \
      coalesce(sum(tool IN ('request', 'request_write') AND ok), 0), \
      coalesce(sum(tool = 'check' AND verdict = 'PASS'), 0), \
      coalesce(sum(tool = 'check' AND verdict = 'FAIL'), 0), \
      coalesce(sum(tool = 'report' AND ok), 0), \
-     coalesce(sum(tool = 'annotate' AND ok), 0), \
+     coalesce(sum(tool IN ('annotate', 'report') AND ok), 0), \
      coalesce(sum(NOT ok), 0), \
      max(time) \
      FROM agent_calls WHERE session_id = ?1";
@@ -386,6 +386,23 @@ mod tests {
                 duration: 5,
                 ..AgentCall::default()
             },
+            // A note of its own, and a report, which leaves one on its after trace.
+            AgentCall {
+                tool: "annotate".into(),
+                args: serde_json::json!({"id": "T2", "note": "fixed the N+1"}),
+                ok: true,
+                time: 50,
+                duration: 1,
+                ..AgentCall::default()
+            },
+            AgentCall {
+                tool: "report".into(),
+                args: serde_json::json!({"before": "T1", "after": "T2"}),
+                ok: true,
+                time: 60,
+                duration: 3,
+                ..AgentCall::default()
+            },
         ];
         for call in &calls {
             reader.record_call(&session("s1"), call).unwrap();
@@ -407,9 +424,9 @@ mod tests {
             listed,
             [serde_json::json!({
                 "id": "s1", "client": "claude-code", "client_version": "2.1.3", "transport": "stdio",
-                "project": "shop", "started": 10, "last_seen": 40,
+                "project": "shop", "started": 10, "last_seen": 60,
                 "counts": {
-                    "calls": 4, "requests": 1, "checks_passed": 1, "checks_failed": 1, "reports": 0, "notes": 0,
+                    "calls": 6, "requests": 1, "checks_passed": 1, "checks_failed": 1, "reports": 1, "notes": 2,
                     "refused": 1,
                 },
             })]
