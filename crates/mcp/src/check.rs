@@ -16,6 +16,8 @@ pub const BASELINE: &str = "baseline.json";
 const TRACES: i64 = 500;
 /// Traces a baseline reads the issues of, per endpoint.
 const ISSUE_TRACES: usize = 20;
+/// Traces a baseline takes per endpoint, the latest: older ones may be of code that has changed since.
+const BASELINE_TRACES: usize = 10;
 /// Slower than the baseline's p50 by this factor, and by `SLOWER_US` at least, is worse: one request's time varies
 /// (the first after a restart is often twice as slow), a regression worth a FAIL doesn't hide in that.
 const SLOWER: f64 = 2.0;
@@ -717,19 +719,25 @@ pub fn save_baseline(dir: &Path, query: &str) -> Result<String, String> {
             format!("No traces match `{query}`: find_traces shows what was recorded.")
         });
     }
-    let mut groups: Vec<(String, Vec<&Value>)> = Vec::new();
+    // Each endpoint's latest traces (the rows come newest first), and how many it has in all.
+    let mut groups: Vec<(String, Vec<&Value>, usize)> = Vec::new();
     for row in &rows {
         let label = row_label(row);
-        match groups.iter_mut().find(|(each, _)| *each == label) {
-            Some((_, rows)) => rows.push(row),
-            None => groups.push((label, vec![row])),
+        match groups.iter_mut().find(|(each, ..)| *each == label) {
+            Some((_, rows, all)) => {
+                *all += 1;
+                if rows.len() < BASELINE_TRACES {
+                    rows.push(row);
+                }
+            }
+            None => groups.push((label, vec![row], 1)),
         }
     }
     let path = dir.join(BASELINE);
     let mut endpoints = read_baseline(dir).ok().flatten().unwrap_or_default();
     let now = search::now_us();
     let mut lines = Vec::new();
-    for (label, rows) in &groups {
+    for (label, rows, all) in &groups {
         let mut durations: Vec<i64> = rows.iter().map(|row| int(row, "duration")).collect();
         durations.sort_unstable();
         let p50 = durations[durations.len() / 2];
@@ -749,9 +757,13 @@ pub fn save_baseline(dir: &Path, query: &str) -> Result<String, String> {
                 }
             }
         }
+        let calls = if *all > rows.len() {
+            format!("the latest {} of {all} calls", rows.len())
+        } else {
+            compact::count(rows.len() as i64, "call", "calls")
+        };
         lines.push(format!(
-            "{label} · {} · p50 {} · {} SQL per call · {}",
-            compact::count(rows.len() as i64, "call", "calls"),
+            "{label} · {calls} · p50 {} · {} SQL per call · {}",
             split::duration(p50 as f64),
             number(sql),
             compact::count(seen.len() as i64, "issue", "issues"),
@@ -764,12 +776,20 @@ pub fn save_baseline(dir: &Path, query: &str) -> Result<String, String> {
     let saved = json!({"version": 1, "endpoints": endpoints});
     std::fs::write(&path, format!("{:#}\n", saved))
         .map_err(|error| format!("{}: {error}", path.display()))?;
+    let used: usize = groups.iter().map(|(_, rows, _)| rows.len()).sum();
+    let latest = if used < rows.len() {
+        format!(
+            " (each endpoint's latest {BASELINE_TRACES}: older ones may be of code that has changed since)"
+        )
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "baseline saved to {}: {} from {}\n{}\n\ncheck compares with it: slower than {SLOWER}× its p50 (and by 50 ms), \
-         more SQL per call, issues it doesn't list. Save it again to move it.",
+        "baseline saved to {}: {} from {}{latest}\n{}\n\ncheck compares with it: slower than {SLOWER}× its p50 (and \
+         by 50 ms), more SQL per call, issues it doesn't list. Save it again to move it.",
         shown(&path),
         compact::count(groups.len() as i64, "endpoint", "endpoints"),
-        compact::count(rows.len() as i64, "trace", "traces"),
+        compact::count(used as i64, "trace", "traces"),
         lines.join("\n"),
     ))
 }

@@ -12,7 +12,8 @@
   `--dir`, `--values` and `--apps` go after `--command` too.
 - MCP: `request` and `request_write` call the app on this machine and return
   the trace it left. `check` says PASS or FAIL against the budgets in
-  `tracepanel.toml` and the baseline `baseline_save` keeps.
+  `tracepanel.toml` and the baseline `baseline_save` keeps, from each
+  endpoint's latest 10 traces.
 - `tracepanel-agent check` for CI: exits 1 on FAIL, `--format github`
   annotates. `check`, `compare_traces` and `find_traces` return JSON too.
 - MCP: `report` writes a change's before and after as Markdown for the PR,
