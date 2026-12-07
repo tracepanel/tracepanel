@@ -9,6 +9,7 @@
 //! [`about`]).
 
 pub mod about;
+pub mod browsers;
 pub mod live;
 pub mod local;
 pub mod values;
