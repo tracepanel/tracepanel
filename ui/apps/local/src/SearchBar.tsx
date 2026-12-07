@@ -372,6 +372,8 @@ function systemFilters(system: string, family: Family | undefined): Control[] {
 
 const QUICK: Record<Exclude<Section, CallsSection>, Control[]> = {
   traces: [TIME, STATUS, METHOD, ROUTE, SLOWER, ISSUE, CONTAINS],
+  // The Agent page lists sessions, with no search of its own: a session's traces open in Search (session:<id>).
+  agent: [],
   logs: [
     { ...TIME, verb: "Logged" },
     {
@@ -642,6 +644,7 @@ const EXAMPLE: Record<Exclude<Section, CallsSection>, string> = {
   logs: "level:error",
   errors: "ZeroDivisionError route:/api/*",
   issues: "kind:n+1",
+  agent: "",
 };
 
 interface Suggestion {
@@ -1070,7 +1073,7 @@ export function SearchBar(props: SearchBarProps) {
   const [open, setOpen] = useOpenMenu(section);
   const { parsed, chips } = box;
   return (
-    <div className="relative px-10 pt-5 pb-6">
+    <div className="relative px-10 max-sm:px-4 pt-5 pb-6">
       <div
         data-error={error ? "" : undefined}
         className={cn(

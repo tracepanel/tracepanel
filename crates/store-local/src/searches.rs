@@ -32,6 +32,18 @@ pub(crate) fn has(term: &Term) -> search::Clause {
     }
 }
 
+/// `by:agent`: the traces an AI coding agent made (its `request`), not the ones it only read.
+fn made_by(term: &Term) -> search::Clause {
+    match (term.op.as_str(), term.value.as_str()) {
+        (":", "agent") => Ok((
+            "id IN (SELECT trace_id FROM agent_traces WHERE role = 'made')".into(),
+            vec![],
+        )),
+        (":", _) => Err(SearchError("by expects: agent".into())),
+        _ => Err(SearchError("by supports only ':'".into())),
+    }
+}
+
 pub(crate) fn contains(column: &'static str) -> Compiler {
     Box::new(move |term| {
         Ok((
@@ -175,6 +187,21 @@ pub(crate) fn trace_search() -> search::Schema {
             ),
             ("cache", contains("cache_aliases")),
             ("call_duration", call_slower()),
+            // What AI coding agents did through the MCP server (agent.rs): the traces a session named, those an
+            // agent made.
+            (
+                "session",
+                Box::new(|term| {
+                    if term.op != ":" {
+                        return Err(SearchError("session supports only ':'".into()));
+                    }
+                    Ok((
+                        "id IN (SELECT trace_id FROM agent_traces WHERE session_id = ?)".into(),
+                        vec![Sql::Text(term.value.clone())],
+                    ))
+                }),
+            ),
+            ("by", Box::new(made_by)),
         ],
         vec![],
     );

@@ -4,6 +4,18 @@
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 /* What only the light theme does (a control raised on white by a shadow where the dark one fills it). */
 @custom-variant light (&:where([data-theme="light"], [data-theme="light"] *));
+/* A phone: a narrow console, or the panel on a touch screen as narrow (a desktop's panel docked right is as narrow,
+   and keeps its look). */
+@custom-variant phone {
+  @media (max-width: 40rem) {
+    &:where(:root:not([data-embedded]) *) {
+      @slot;
+    }
+  }
+  @media (max-width: 40rem) and (pointer: coarse) {
+    @slot;
+  }
+}
 
 /* Component classes live in this package: let Tailwind find them wherever the app builds from. */
 @source "./";

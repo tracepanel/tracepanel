@@ -52,7 +52,7 @@ export function PropTable({ rows, dense = false }: { rows: readonly PropRow[]; d
                 <CopyButton
                   text={row.copy}
                   label={`Copy ${row.label.toLowerCase()}`}
-                  className="size-5 shrink-0 opacity-0 transition-opacity group-hover/row:opacity-100 focus-visible:opacity-100"
+                  className="size-5 shrink-0 opacity-0 transition-opacity group-hover/row:opacity-100 [@media(hover:none)]:opacity-100 focus-visible:opacity-100"
                 />
               ) : null}
             </dd>

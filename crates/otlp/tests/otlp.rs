@@ -1238,3 +1238,79 @@ fn a_gateway_s_graphql_document_is_its_trace_s() {
         json!("query Books{books{title author{name}}}")
     );
 }
+
+/// The endpoint as served to `peer`, for an agent that takes other machines' exports with `token`.
+async fn export_from(
+    peer: &str,
+    token: Option<&str>,
+    authorization: Option<&str>,
+) -> (StatusCode, String) {
+    let sink = Arc::new(|_: Batch| {});
+    let access = token
+        .map(tracepanel_protocol::access::Access::with_token)
+        .unwrap_or_default();
+    let peer: std::net::SocketAddr = peer.parse().unwrap();
+    let router = tracepanel_otlp::guarded(
+        tracepanel_otlp::router(sink, Activity::default(), "shop".into()),
+        access,
+    )
+    .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+    let mut request =
+        Request::post("/v1/traces").header(header::CONTENT_TYPE, "application/x-protobuf");
+    if let Some(authorization) = authorization {
+        request = request.header(header::AUTHORIZATION, authorization);
+    }
+    let response = router
+        .oneshot(request.body(Body::from(exports()[0].clone())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_machine_exports_only_with_the_token() {
+    let token = Some("the-token");
+
+    assert_eq!(
+        export_from("172.17.0.5:5000", token, Some("Bearer the-token"))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        export_from("172.17.0.5:5000", token, None).await,
+        (
+            StatusCode::UNAUTHORIZED,
+            "This agent takes OTLP from other machines only with its token, the one in agent.token in its store \
+             directory: send it as Authorization: Bearer <token>, \
+             OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>."
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        export_from("172.17.0.5:5000", token, Some("Bearer nope")).await,
+        (
+            StatusCode::UNAUTHORIZED,
+            "The token sent is not this agent's: it takes the one in agent.token in its store directory (send it \
+             as Authorization: Bearer <token>, OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>)."
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        export_from("172.17.0.5:5000", None, Some("Bearer the-token")).await,
+        (
+            StatusCode::FORBIDDEN,
+            "This agent takes OTLP from this machine only.".to_owned()
+        )
+    );
+
+    // This machine, as before.
+    assert_eq!(
+        export_from("127.0.0.1:5000", token, None).await.0,
+        StatusCode::OK
+    );
+}

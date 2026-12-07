@@ -91,7 +91,7 @@ export function NameValues({ rows, nested = false }: { rows: readonly NameValue[
             </span>
             <span
               className={cn(
-                "flex shrink-0 items-start gap-0.5 opacity-0 transition-opacity group-hover/pair:opacity-100 focus-within:opacity-100",
+                "flex shrink-0 items-start gap-0.5 opacity-0 transition-opacity group-hover/pair:opacity-100 [@media(hover:none)]:opacity-100 focus-within:opacity-100",
                 look.actions,
               )}
             >

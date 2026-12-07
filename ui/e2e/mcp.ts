@@ -14,20 +14,23 @@ export class McpServer {
   private readonly waiting = new Map<number, (message: Json) => void>();
   private next = 1;
 
-  private constructor() {
-    this.process = spawn(AGENT, ["mcp", "--apps", "--dir", STORE]);
+  private constructor(args: readonly string[]) {
+    this.process = spawn(AGENT, ["mcp", ...args, "--dir", STORE]);
     createInterface({ input: this.process.stdout }).on("line", (line) => {
       const message = JSON.parse(line) as Json;
       this.waiting.get(message["id"] as number)?.(message);
     });
   }
 
-  static async start(): Promise<McpServer> {
-    const server = new McpServer();
+  /** With MCP Apps on, as a host that renders them; `as` another client, with the server's `args`. */
+  static async start(
+    as: { client: Json; args: readonly string[] } = { client: { name: "e2e-host", version: "1" }, args: ["--apps"] },
+  ): Promise<McpServer> {
+    const server = new McpServer(as.args);
     await server.request("initialize", {
       protocolVersion: "2025-11-25",
       capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } },
-      clientInfo: { name: "e2e-host", version: "1" },
+      clientInfo: as.client,
     });
     server.process.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
     return server;

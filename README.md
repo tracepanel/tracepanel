@@ -149,6 +149,43 @@ The Python and JavaScript SDKs also have `tracepanel dev`, which runs the agent
 in the foreground, and `tracepanel run <command>`, which turns Tracepanel on for
 one command.
 
+### An app in a container
+
+An app in a container reaches the agent on the host only when the agent
+listens on an address the container can reach. Other machines on your
+network can reach that address too, so they need the agent's token. The
+agent makes it the first time, in `.tracepanel/agent.token`, readable by you
+only, and keeps it across restarts. Your app sends it from
+`TRACEPANEL_AGENT_TOKEN`. Pass it from the host's environment as the stack
+starts. Never write it into the image or the compose file:
+
+```yaml
+services:
+  api:
+    environment:
+      TRACEPANEL_AGENT: tcp:host.docker.internal:7701
+      TRACEPANEL_CONSOLE_URL: http://host.docker.internal:7702/
+      TRACEPANEL_AGENT_TOKEN: ${TRACEPANEL_AGENT_TOKEN:?see .tracepanel/agent.token}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+```
+
+```bash
+tracepanel-agent --listen tcp:0.0.0.0:7701 --serve 0.0.0.0:7702
+TRACEPANEL_AGENT_TOKEN=$(cat .tracepanel/agent.token) docker compose up
+```
+
+On Linux, the Docker bridge's address, such as `tcp:172.17.0.1:7701`, keeps
+the rest of the network out. OrbStack on macOS brings a container's calls to
+`host.docker.internal` from `127.0.0.1`, so there the agent can stay on
+`127.0.0.1` and needs no token. This machine never needs one.
+
+To open the console from another machine, open its address once with
+`?token=` and the token. The console moves it into a cookie for its port.
+OpenTelemetry exporters send it as a header:
+`OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>`. To pick the
+token yourself, set `TRACEPANEL_AGENT_TOKEN` for the agent too.
+
 ## OpenTelemetry
 
 The agent takes OpenTelemetry spans over OTLP/HTTP on `127.0.0.1:4318`, where
@@ -220,6 +257,13 @@ variables unless you start the server with `--values`. The
 [AI coding agents](https://tracepanel.dev/docs/ai-agents) page lists the tools
 and the setup for each editor.
 
+When each service runs in a project of its own, with its own agent and store,
+the answers follow a chain of calls into the other projects, as the console
+does. The server asks their agents on this machine, even when no agent runs
+for its own project. Their traces come with their project's name and a link
+to its console. An agent that doesn't answer in time is named, and its traces
+are left out.
+
 `request` makes a GET request to your app and returns the response with the
 trace it left, so the coding agent reproduces a bug without a shell.
 `request_write` sends POST, PUT, PATCH and DELETE, and your editor asks you
@@ -275,6 +319,23 @@ console's Share makes, to attach to the pull request. Without `--values` the
 snapshots leave the values out, as Share does. Every answer ends with a link
 to the trace, tab and row it names in the console, when the console runs.
 
+### What the coding agent did
+
+The console's Agent page shows what each coding agent session did, so you see
+the same runtime the agent saw. A session is one MCP connection. Its timeline
+lists each tool call in order: the requests it made with the traces they
+left, each `check` with its verdict and the rules it broke, before and after
+with their numbers, and each report with its files. Traces the agent made
+carry an `agent` mark in the lists. Search finds them with `by:agent`, and a
+session's traces with `session:<id>`.
+
+`annotate` leaves a short note on a trace, such as `N+1 removed with
+select_related()`. `report` adds its summary to the after trace. The notes
+show above the trace's tabs in the console and the panel. The session log
+keeps arguments without values: a path without its query, header names
+without their values, no request body. With `--values` it keeps them all.
+The store keeps the latest 100 sessions.
+
 ### The trace in the chat
 
 Chat apps that render MCP Apps can show the trace itself next to the answer:
@@ -288,11 +349,49 @@ viewer reads the trace from the store through the MCP server and loads
 nothing from the network. It leaves the values out, as the answers do,
 unless the server runs with `--values`.
 
+### Over HTTP
+
+The agent that serves the console also serves the MCP server at `/mcp` on
+the console's port, over Streamable HTTP, with the same tools and answers.
+It suits a coding agent that reaches the app only over the network, such as
+one outside a devcontainer:
+
+```bash
+tracepanel-agent --serve 127.0.0.1:8765
+claude mcp add --transport http tracepanel http://127.0.0.1:8765/mcp
+```
+
+`tracepanel-agent mcp install --http` writes the URL into each config:
+`{"type": "http", "url": …}` for Claude Code and VS Code, `{"url": …}` for
+Cursor, `url = …` for Codex. It takes the console's address from
+`.tracepanel/console.addr`. An agent an SDK starts serves the console on any
+free port, which changes when it restarts, so give it a fixed one, or keep
+stdio, the default. Options go in the URL: `?values=1` shows the values,
+`?apps=1` turns on MCP Apps, and both stay off unless the URL asks.
+
+`/mcp` answers this machine only, as the console does. It refuses a request
+from another site's page (by its `Origin`) and one whose `Host` isn't
+`localhost`, `127.0.0.1` or `[::1]`, as a DNS rebinding attack sends. When
+the console listens on other addresses, as `--serve 0.0.0.0:8765` does,
+other machines still get `403` until you start the agent with
+`TRACEPANEL_MCP_REMOTE=1`. They then send the agent's token, the one in
+`.tracepanel/agent.token` (or `TRACEPANEL_AGENT_TOKEN`) that the console
+takes too, as `Authorization: Bearer <token>`:
+
+```bash
+claude mcp add --transport http tracepanel http://devbox:8765/mcp \
+  --header "Authorization: Bearer $(cat .tracepanel/agent.token)"
+```
+
 ## Privacy
 
 Traces stay in `.tracepanel/` in your project. Add it to `.gitignore`. The
 agent sends nothing anywhere. By default the console and the OTLP intake
 listen on `127.0.0.1`, and the agent takes traces from this machine only.
+Where it listens on other addresses, other machines need its token (see
+[An app in a container](#an-app-in-a-container)).
+The console answers a `Host` of `localhost`, an IP address or the name
+given to `--serve`, and takes no writes from other sites' pages.
 Tracepanel masks values under names that look secret, such as passwords,
 tokens and keys.
 

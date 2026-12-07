@@ -264,7 +264,7 @@ function EntryScreen({
       <PageHeader title={entry.label} description={entry.description} actions={<EntryActions reading={scrolled} />} />
       <EntrySearch {...{ section, q, view, spec, known }} loaded={data.loaded} onChange={setQuery} />
       <section
-        className="min-h-0 flex-1 overflow-y-auto px-10 pb-10"
+        className="min-h-0 flex-1 overflow-y-auto px-10 max-sm:px-4 pb-10"
         aria-label={entry.label}
         data-scroll=""
         onScroll={(event) => setScrolled(event.currentTarget.scrollTop > 40)}

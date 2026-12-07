@@ -18,7 +18,15 @@ export default defineConfig({
     // The lists and charts move on their own clock: the tests read them still.
     reducedMotion: "reduce",
   },
-  projects: [{ name: "chromium", use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } } }],
+  projects: [
+    {
+      name: "chromium",
+      use: { ...devices["Desktop Chrome"], viewport: { width: 1440, height: 900 } },
+      testIgnore: /mobile\.spec\.ts/,
+    },
+    // A phone: touch, a narrow screen. Its own specs: the console and the panel as a phone has them.
+    { name: "mobile", use: { ...devices["Pixel 7"] }, testMatch: /mobile\.spec\.ts/ },
+  ],
   webServer: {
     // A fresh store each run: the seed is all it holds.
     command: `rm -rf "${STORE}" && "${AGENT}" --dir "${STORE}" --serve 127.0.0.1:${PORT}`,

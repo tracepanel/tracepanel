@@ -254,7 +254,7 @@ function GroupHeader({
         actions={<RefreshControl />}
       />
       <div className="flex flex-wrap items-center gap-3">
-        <h1 className="flex min-w-0 flex-1 items-center gap-3 font-mono text-2xl font-semibold">
+        <h1 className="flex min-w-0 flex-1 items-center gap-3 font-mono text-2xl font-semibold max-sm:basis-full max-sm:flex-wrap max-sm:[overflow-wrap:anywhere]">
           <Title section={section} groupKey={groupKey} />
         </h1>
         <Button
@@ -301,7 +301,7 @@ export function GroupPage({
   // Its traces' rule, as the Overview says it: a page's group is named after its view or action.
   const rule = slowRuleOf(ENTRY[section].scope.match(/kind:(\w+)/)?.[1] ?? "http", groupKey);
   return (
-    <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-9 px-10 pt-7 pb-16 *:min-w-0">
+    <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-9 px-10 max-sm:px-4 pt-7 pb-16 *:min-w-0">
       {/* One column no wider than the page: a long error message or SQL wraps instead of widening it. */}
       <GroupHeader section={section} groupKey={groupKey} scope={scope} calls={s.calls} all={all} />
 

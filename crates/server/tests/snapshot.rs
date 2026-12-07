@@ -106,9 +106,15 @@ async fn share_gets_the_file_the_mcp_report_writes() {
         json!({"values": false, "plans": plans}),
     )
     .await;
-    let written = tracepanel_server::snapshot_file(&reader, N_PLUS_ONE, false, None, None)
-        .unwrap()
-        .unwrap();
+    let written = tracepanel_server::snapshot_file(
+        &reader,
+        N_PLUS_ONE,
+        false,
+        None,
+        &tracepanel_store_local::no_remote,
+    )
+    .unwrap()
+    .unwrap();
 
     assert_eq!(
         (status, kind.as_str()),
