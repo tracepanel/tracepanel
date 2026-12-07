@@ -2240,6 +2240,7 @@ name = "tracepanel-protocol"
 version = "0.17.0"
 dependencies = [
  "codspeed-divan-compat",
+ "getrandom 0.4.3",
  "serde",
  "serde_json",
  "tokio",

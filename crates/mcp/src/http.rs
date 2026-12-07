@@ -6,7 +6,7 @@
 //! unless asked) and `?apps=1` (MCP Apps). Who may call: this machine only, as the console, with a `Host` of its own
 //! (`localhost`, `127.0.0.1`, `[::1]`) and no `Origin` but a page on this machine's: another site's page (DNS
 //! rebinding, a cross-site request) is refused. Other machines only with a token (`Authorization: Bearer`), which the
-//! agent has only when `TRACEPANEL_MCP_REMOTE=1` started it.
+//! agent takes only when `TRACEPANEL_MCP_REMOTE=1` started it: the agent's own (`agent.token`), as the console takes.
 
 use crate::{Handler, Server};
 use axum::Router;
@@ -18,15 +18,14 @@ use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tower_service::Service;
+use tracepanel_protocol::access::same;
+use tracepanel_protocol::browsers::{self, local_origin};
 
 /// Where the console serves it.
 pub const PATH: &str = "/mcp";
 
 /// `TRACEPANEL_MCP_REMOTE=1`: other machines may call `/mcp`, with the token.
 pub const REMOTE_ENV: &str = "TRACEPANEL_MCP_REMOTE";
-
-/// The token's file in the store's directory.
-pub const TOKEN_FILE: &str = "mcp.token";
 
 type Mcp = StreamableHttpService<Handler, LocalSessionManager>;
 
@@ -112,6 +111,13 @@ pub fn options(query: Option<&str>) -> Result<(bool, bool), String> {
     Ok((values, apps))
 }
 
+/// `/mcp` without `TRACEPANEL_MCP_REMOTE=1`: this machine's calls only.
+const LOCAL_ONLY: Refused = Refused(
+    StatusCode::FORBIDDEN,
+    "Forbidden: /mcp answers this machine only; TRACEPANEL_MCP_REMOTE=1 on the agent opens it to others, with \
+     a token",
+);
+
 /// Why a call is refused: its status and what it says.
 #[derive(Debug, PartialEq)]
 pub struct Refused(pub StatusCode, pub &'static str);
@@ -152,56 +158,33 @@ pub fn access(
         let given = authorization.strip_prefix("Bearer ").unwrap_or("");
         return match token {
             Some(token) if same(given.trim().as_bytes(), token.as_bytes()) => Ok(()),
-            _ => Err(Refused(
+            Some(_) => Err(Refused(
                 StatusCode::UNAUTHORIZED,
                 "Unauthorized: not the token",
             )),
+            // The agent's token passed the console's check, but `/mcp` isn't open to other machines.
+            None => Err(LOCAL_ONLY),
         };
     }
     if !peer.is_some_and(|peer| peer.to_canonical().is_loopback()) {
         return Err(if token.is_some() {
             Refused(
                 StatusCode::UNAUTHORIZED,
-                "Unauthorized: from another machine, /mcp takes the token in the store's mcp.token \
+                "Unauthorized: from another machine, /mcp takes the agent's token, agent.token in the store \
                  (Authorization: Bearer)",
             )
         } else {
-            Refused(
-                StatusCode::FORBIDDEN,
-                "Forbidden: /mcp answers this machine only; TRACEPANEL_MCP_REMOTE=1 on the agent opens it to \
-                 others, with a token",
-            )
+            LOCAL_ONLY
         });
     }
-    if !text(header::HOST).is_some_and(local_host) {
+    // A Host is a must (every client sends one), and one no outside site can own, as the console's.
+    if !text(header::HOST).is_some_and(|host| browsers::check_host(Some(host), &[]).is_ok()) {
         return Err(Refused(
             StatusCode::FORBIDDEN,
-            "Forbidden: /mcp answers a Host of localhost, 127.0.0.1 or [::1]",
+            "Forbidden: /mcp answers a Host of this machine: localhost, an IP address or a .internal name",
         ));
     }
     Ok(())
-}
-
-/// `localhost`, `127.0.0.1` or `[::1]`, with a port or without.
-fn local_host(host: &str) -> bool {
-    let name = match host.rsplit_once(':') {
-        Some((name, port)) if !name.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
-        _ => host,
-    };
-    matches!(name, "localhost" | "127.0.0.1" | "[::1]")
-}
-
-/// A page on this machine: `http(s)://` and a local host.
-fn local_origin(origin: &str) -> bool {
-    origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-        .is_some_and(local_host)
-}
-
-/// Equal, in a time that says nothing of where they differ.
-fn same(given: &[u8], token: &[u8]) -> bool {
-    given.len() == token.len() && given.iter().zip(token).fold(0, |all, (a, b)| all | (a ^ b)) == 0
 }
 
 #[cfg(test)]
@@ -260,7 +243,7 @@ mod tests {
             access(LOCAL, &headers(&[("host", "evil.example:8765")]), None),
             Err(Refused(
                 StatusCode::FORBIDDEN,
-                "Forbidden: /mcp answers a Host of localhost, 127.0.0.1 or [::1]"
+                "Forbidden: /mcp answers a Host of this machine: localhost, an IP address or a .internal name"
             ))
         );
     }
@@ -318,7 +301,7 @@ mod tests {
             access(OTHER, &headers(&[host]), Some("s3cret")),
             Err(Refused(
                 StatusCode::UNAUTHORIZED,
-                "Unauthorized: from another machine, /mcp takes the token in the store's mcp.token \
+                "Unauthorized: from another machine, /mcp takes the agent's token, agent.token in the store \
                  (Authorization: Bearer)"
             ))
         );
@@ -342,14 +325,14 @@ mod tests {
             ),
             wrong
         );
-        // Without TRACEPANEL_MCP_REMOTE there is no token: none is right.
+        // Without TRACEPANEL_MCP_REMOTE there is no token: /mcp is this machine's, whatever is sent.
         assert_eq!(
             access(
                 LOCAL,
                 &headers(&[host, ("authorization", "Bearer s3cret")]),
                 None
             ),
-            wrong
+            Err(LOCAL_ONLY)
         );
 
         assert_eq!(

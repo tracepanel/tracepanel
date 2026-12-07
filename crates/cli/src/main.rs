@@ -4,8 +4,10 @@
 //! (`--otlp`, else `TRACEPANEL_OTLP`, else 127.0.0.1:4318, where they send them unless told otherwise). Its addresses
 //! go to `<dir>/agent.addr` and `<dir>/console.addr`, where the SDKs look for them, and `<dir>/otlp.addr` while it
 //! takes OTLP. One agent serves a store: it holds `<dir>/agent.lock` while it
-//! runs, and another started on the same store exits at once with status 3 (`ALREADY_RUNS`). With `TRACEPANEL_API_KEY` set, it also sends the traces it keeps
-//! to Tracepanel Cloud (`tracepanel-sender`).
+//! runs, and another started on the same store exits at once with status 3 (`ALREADY_RUNS`). Where other machines
+//! reach one of its addresses (`0.0.0.0`, for an app in a container), they need the store's token: `<dir>/agent.token`,
+//! or `TRACEPANEL_AGENT_TOKEN` (`tracepanel_protocol::access`). With `TRACEPANEL_API_KEY` set, it also sends the
+//! traces it keeps to Tracepanel Cloud (`tracepanel-sender`).
 
 #[cfg(all(target_arch = "arm", target_env = "musl"))]
 mod arm_eabi;
@@ -21,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::time::Duration;
-use tracepanel_protocol::{Activity, Batch, Listener, Received, Sink};
+use tracepanel_protocol::{Activity, Batch, Listener, Received, Sink, access};
 use tracepanel_sender::Sender;
 use tracepanel_server::neighbors::{OtlpHolder, Registration};
 use tracepanel_store_local::{self as store_local, Store};
@@ -43,8 +45,9 @@ const USAGE: &str = "usage: tracepanel-agent [--dir DIR] [--listen unix|tcp:HOST
   --dir        the project's store directory (default .tracepanel)
   --listen     where SDKs connect: a unix socket (default; not on Windows) or TCP, e.g. tcp:127.0.0.1:0
   --serve      also serve the console (UI and API), e.g. 127.0.0.1:8765 (port 0: any free one), and the MCP
-               server over HTTP at /mcp: this machine only, unless $TRACEPANEL_MCP_REMOTE=1 lets others call
-               with the token in DIR/mcp.token
+               server over HTTP at /mcp. Other machines (an app in a container) reach an address such as
+               0.0.0.0:PORT only with the token in DIR/agent.token, made then, or $TRACEPANEL_AGENT_TOKEN: SDKs
+               read that variable; /mcp takes them only when $TRACEPANEL_MCP_REMOTE=1 too
   --otlp       take OpenTelemetry exporters' spans over OTLP/HTTP here, or off (default $TRACEPANEL_OTLP, else
                127.0.0.1:4318). One agent per machine gets a port: give each project's its own, as
                TRACEPANEL_OTLP=127.0.0.1:4319 in that project's environment
@@ -511,7 +514,32 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open(&store_path)?;
     let listener = bind(&dir, listen.as_deref()).await?;
     let address = listener.address()?;
-    let activity = Activity::default();
+    let otlp_wanted = otlp_address(otlp.as_deref(), std::env::var(OTLP_ENV).ok().as_deref());
+    let mut activity = Activity::default();
+    // Listening where other machines reach it (an app in a container): they need the token.
+    // `TRACEPANEL_MCP_REMOTE=1` with a console: `/mcp` takes other machines' calls with the token, wherever it listens.
+    let mcp_reached = (serve.is_some() && mcp_remote()).then(|| "/mcp".to_owned());
+    let token_line = match others_reach(listen.as_deref(), serve.as_deref(), otlp_wanted.as_deref())
+        .map(str::to_owned)
+        .or(mcp_reached)
+    {
+        Some(address) => {
+            let env = std::env::var(access::TOKEN_ENV).ok();
+            let (token, source) = access::token(&dir, env.as_deref())?;
+            activity.access = access::Access::with_token(&token);
+            Some(match source {
+                access::Source::Env => format!(
+                    "from {} (other machines reach {address}: they send it)",
+                    access::TOKEN_ENV
+                ),
+                access::Source::File(file) => format!(
+                    "{} (other machines reach {address}: they send it)",
+                    file.display()
+                ),
+            })
+        }
+        None => None,
+    };
     activity.touch();
 
     let (queue, frames) = sync_channel::<Message>(QUEUE);
@@ -537,7 +565,6 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let sender = queue.clone();
     let sink: Sink = Arc::new(move |batch: Batch| enqueue(&sender, batch));
 
-    let otlp_wanted = otlp_address(otlp.as_deref(), std::env::var(OTLP_ENV).ok().as_deref());
     // The agent says whose it is on its OTLP port: another project's agent that wants the same one names it.
     let project = tracepanel_server::neighbors::project(&dir.to_string_lossy());
     let OtlpStart {
@@ -576,6 +603,9 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(cloud) = &cloud_line {
         println!("  cloud    {cloud}");
+    }
+    if let Some(token) = &token_line {
+        println!("  token    {token}");
     }
     match idle_exit {
         Some(seconds) => println!("Ctrl-C stops it; it exits after {seconds} s unused"),
@@ -726,6 +756,22 @@ async fn say_otlp_missed(missed: tracepanel_server::Otlp, own: String) {
     eprintln!("tracepanel-agent: {}", otlp_missed_line(&missed, &holder));
 }
 
+/// The first of the agent's addresses other machines reach (`--listen tcp:`, `--serve`, OTLP), if any.
+fn others_reach<'a>(
+    listen: Option<&'a str>,
+    serve: Option<&'a str>,
+    otlp: Option<&'a str>,
+) -> Option<&'a str> {
+    [
+        listen.and_then(|listen| listen.strip_prefix("tcp:")),
+        serve,
+        otlp,
+    ]
+    .into_iter()
+    .flatten()
+    .find(|address| access::reaches_others(address))
+}
+
 /// Serves the console on `addr`, with the MCP server at `/mcp`, and writes where to find it: its URL, its task, this
 /// agent's entry among its neighbours (removed as it goes) and the MCP server's line for the output.
 async fn start_console(
@@ -746,19 +792,14 @@ async fn start_console(
     let token = tracepanel_server::neighbors::token();
     tracepanel_server::identify(token.clone(), url.clone());
     let registration = tracepanel_server::neighbors::register(dir, &url, &token).ok();
-    let remote = apps_from_env(
-        std::env::var(tracepanel_mcp::http::REMOTE_ENV)
-            .ok()
-            .as_deref(),
-    );
-    let mcp_token = if remote { Some(mcp_token(dir)?) } else { None };
+    // Other machines call `/mcp` with the agent's token (`agent.token`), as the console, when
+    // `TRACEPANEL_MCP_REMOTE=1` opens it to them.
+    let mcp_token = mcp_remote()
+        .then(|| activity.access.token().map(str::to_owned))
+        .flatten();
     let mut mcp_line = format!("{url}mcp");
-    if remote {
-        let file = dir.join(tracepanel_mcp::http::TOKEN_FILE);
-        mcp_line += &format!(
-            " (other machines too, with the token in {})",
-            file.display()
-        );
+    if mcp_token.is_some() {
+        mcp_line += " (other machines too, with the agent's token)";
     }
     let mcp = tracepanel_mcp::Server::new(dir.to_path_buf(), false)
         .with_snapshot_file(tracepanel_server::snapshot_file)
@@ -773,25 +814,29 @@ async fn start_console(
         activity.clone(),
         sink.clone(),
         mcp,
+        served_name(addr),
     ));
     Ok((url, task, registration, mcp_line))
 }
 
-/// The token other machines call `/mcp` with (`TRACEPANEL_MCP_REMOTE=1`): the store's `mcp.token`, made the first
-/// time, readable by its owner only. It stays the same across restarts, so clients keep theirs.
-fn mcp_token(dir: &Path) -> std::io::Result<String> {
-    let file = dir.join(tracepanel_mcp::http::TOKEN_FILE);
-    let kept = std::fs::read_to_string(&file).unwrap_or_default();
-    if kept.trim().len() >= 32 {
-        return Ok(kept.trim().to_owned());
+/// `TRACEPANEL_MCP_REMOTE=1`: other machines may call `/mcp` too, with the agent's token.
+fn mcp_remote() -> bool {
+    apps_from_env(
+        std::env::var(tracepanel_mcp::http::REMOTE_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The host name of `--serve HOST:PORT`, which browsers may then send as `Host` (an IP address or `localhost` they may
+/// send anyway).
+fn served_name(addr: &str) -> Vec<String> {
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
+    if host.is_empty() || host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok() {
+        Vec::new()
+    } else {
+        vec![host.to_owned()]
     }
-    let token = tracepanel_server::neighbors::token() + &tracepanel_server::neighbors::token();
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    std::io::Write::write_all(&mut options.open(&file)?, format!("{token}\n").as_bytes())?;
-    Ok(token)
 }
 
 /// The listener SDKs connect to: `tcp:HOST:PORT`, else a unix socket where there are any, else TCP on a free port.
@@ -920,9 +965,11 @@ async fn serve_console(
     activity: Activity,
     sink: tracepanel_protocol::Sink,
     mcp: axum::Router,
+    names: Vec<String>,
 ) {
     // The console takes a page's browser traces too, on its own address (a dev server proxies it to the page).
-    let served = tracepanel_server::serve_on(listener, reader, activity, Some(sink), Some(mcp));
+    let served =
+        tracepanel_server::serve_on(listener, reader, activity, Some(sink), Some(mcp), names);
     if let Err(error) = served.await {
         eprintln!("tracepanel-agent: console stopped: {error}");
     }
@@ -1068,6 +1115,18 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn the_name_given_to_serve() {
+        assert_eq!(
+            served_name("devbox.lan:7702"),
+            vec!["devbox.lan".to_owned()]
+        );
+        assert_eq!(served_name("localhost:0"), vec!["localhost".to_owned()]);
+        assert_eq!(served_name("127.0.0.1:0"), Vec::<String>::new());
+        assert_eq!(served_name("0.0.0.0:7702"), Vec::<String>::new());
+        assert_eq!(served_name("[::1]:7702"), Vec::<String>::new());
     }
 
     #[test]

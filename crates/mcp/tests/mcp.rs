@@ -3147,7 +3147,7 @@ async fn over_http_other_sites_and_hosts_are_refused() {
         (rebound.status, rebound.body.as_str()),
         (
             403,
-            "Forbidden: /mcp answers a Host of localhost, 127.0.0.1 or [::1]"
+            "Forbidden: /mcp answers a Host of this machine: localhost, an IP address or a .internal name"
         )
     );
 
@@ -3213,7 +3213,7 @@ async fn over_http_other_machines_only_with_the_opt_in_and_its_token() {
     );
     assert_eq!(
         from_elsewhere(&server, None, Some("Bearer guess")).await.0,
-        401
+        403
     );
 
     let token = Some("0123456789abcdef0123456789abcdef");
@@ -3222,7 +3222,7 @@ async fn over_http_other_machines_only_with_the_opt_in_and_its_token() {
         (
             401,
             Some("Bearer".to_owned()),
-            "Unauthorized: from another machine, /mcp takes the token in the store's mcp.token \
+            "Unauthorized: from another machine, /mcp takes the agent's token, agent.token in the store \
              (Authorization: Bearer)"
                 .to_owned()
         )

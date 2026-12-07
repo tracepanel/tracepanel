@@ -11,6 +11,8 @@ publish.workspace = true
 [dependencies]
 tracepanel-analysis.workspace = true
 tracepanel-store-local.workspace = true
+# /mcp's Host and Origin checks, the console's.
+tracepanel-protocol.workspace = true
 rmcp = { version = "3.5.1", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 # /mcp on the console's port (`http`): rmcp's Streamable HTTP service, routed as the console's routes are.
 axum = "0.8"
@@ -25,7 +27,6 @@ tokio = { workspace = true, features = ["rt"] }
 tower = { version = "0.5.3", features = ["util"] }
 tokio.workspace = true
 regex.workspace = true
-tracepanel-protocol.workspace = true
 # report's snapshot files, as the binary writes them.
 tracepanel-server.workspace = true
 # To unpack a snapshot file's parts.

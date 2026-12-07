@@ -1,5 +1,5 @@
 //! The agent's console serves the MCP server at `/mcp`: to this machine, and with `TRACEPANEL_MCP_REMOTE=1` to others
-//! with the token it keeps in the store's `mcp.token`, the same across restarts.
+//! with the agent's token in the store's `agent.token`, the same across restarts.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -90,29 +90,31 @@ fn this_machine_always_others_with_the_opt_in_and_its_token() {
         initialize(&address, &["Host: dev.example"]),
         "HTTP/1.1 403 Forbidden"
     );
-    assert!(!dir.join("mcp.token").exists());
+    assert!(!dir.join("agent.token").exists());
     drop(agent);
 
     let (agent, address) = start(&dir, true);
-    let token = std::fs::read_to_string(dir.join("mcp.token")).unwrap();
+    let token = std::fs::read_to_string(dir.join("agent.token")).unwrap();
     let token = token.trim().to_owned();
     assert_eq!(token.len(), 64);
     assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(dir.join("mcp.token"))
+        let mode = std::fs::metadata(dir.join("agent.token"))
             .unwrap()
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
     let bearer = format!("Authorization: Bearer {token}");
-    // Another machine's name for this one: the token lets it in.
+    // The token lets other machines in (their Host is theirs to name); from this machine a site's name stays
+    // refused (DNS rebinding), token or not.
     assert_eq!(
         initialize(&address, &["Host: dev.example:8765", &bearer]),
-        "HTTP/1.1 200 OK"
+        "HTTP/1.1 403 Forbidden"
     );
+    assert_eq!(initialize(&address, &[&bearer]), "HTTP/1.1 200 OK");
     assert_eq!(
         initialize(&address, &["Authorization: Bearer guess"]),
         "HTTP/1.1 401 Unauthorized"
@@ -123,7 +125,7 @@ fn this_machine_always_others_with_the_opt_in_and_its_token() {
     // Restarted: the same token.
     let (agent, address) = start(&dir, true);
     assert_eq!(
-        std::fs::read_to_string(dir.join("mcp.token"))
+        std::fs::read_to_string(dir.join("agent.token"))
             .unwrap()
             .trim(),
         token
@@ -135,7 +137,7 @@ fn this_machine_always_others_with_the_opt_in_and_its_token() {
     let (agent, address) = start(&dir, false);
     assert_eq!(
         initialize(&address, &["Host: dev.example:8765", &bearer]),
-        "HTTP/1.1 401 Unauthorized"
+        "HTTP/1.1 403 Forbidden"
     );
     drop(agent);
     std::fs::remove_dir_all(dir).unwrap();
