@@ -270,3 +270,101 @@ Claude Code asks to approve the servers in .mcp.json the first time it starts he
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn http_configs_name_the_consoles_url() {
+    let dir = project("http");
+    std::fs::create_dir_all(dir.join(".tracepanel")).unwrap();
+    std::fs::write(
+        dir.join(".tracepanel/console.addr"),
+        "http://127.0.0.1:8765/\n",
+    )
+    .unwrap();
+
+    let (code, out) = agent(
+        &dir,
+        &[
+            "mcp",
+            "install",
+            "--http",
+            "--values",
+            "--client",
+            "all",
+            "--no-instructions",
+        ],
+    );
+
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        out,
+        "URL: http://127.0.0.1:8765/mcp?values=1 (the console's /mcp, this machine only. Its port is the console's: \
+         an agent an SDK starts serves it on any free one, which changes when the agent restarts, and the configs \
+         then point nowhere. Give the console a fixed port (`tracepanel-agent --serve 127.0.0.1:8765`) or keep \
+         stdio, the default; HTTP is for clients that reach the agent only over the network (a devcontainer, \
+         another machine))
+.mcp.json: added for Claude Code
+  \"mcpServers\": { \"tracepanel\": {\"type\": \"http\", \"url\": \"http://127.0.0.1:8765/mcp?values=1\"} }
+.cursor/mcp.json: added for Cursor
+  \"mcpServers\": { \"tracepanel\": {\"url\": \"http://127.0.0.1:8765/mcp?values=1\"} }
+.vscode/mcp.json: added for VS Code
+  \"servers\": { \"tracepanel\": {\"type\": \"http\", \"url\": \"http://127.0.0.1:8765/mcp?values=1\"} }
+.codex/config.toml: added for Codex
+  [mcp_servers.tracepanel] url = \"http://127.0.0.1:8765/mcp?values=1\"
+Claude Code asks to approve the servers in .mcp.json the first time it starts here.
+Codex reads .codex/config.toml only in a project you trust.
+"
+    );
+    let json = |file| serde_json::from_str::<serde_json::Value>(&read(&dir, file)).unwrap();
+    let url = "http://127.0.0.1:8765/mcp?values=1";
+    assert_eq!(
+        json(".mcp.json"),
+        serde_json::json!({"mcpServers": {"tracepanel": {"type": "http", "url": url}}})
+    );
+    assert_eq!(
+        json(".cursor/mcp.json"),
+        serde_json::json!({"mcpServers": {"tracepanel": {"url": url}}})
+    );
+    assert_eq!(
+        json(".vscode/mcp.json"),
+        serde_json::json!({"servers": {"tracepanel": {"type": "http", "url": url}}})
+    );
+    assert_eq!(
+        read(&dir, ".codex/config.toml"),
+        format!("[mcp_servers.tracepanel]\nurl = \"{url}\"\n")
+    );
+
+    // Again: nothing changes.
+    let (code, out) = agent(
+        &dir,
+        &[
+            "mcp",
+            "install",
+            "--http",
+            "--values",
+            "--client",
+            "claude",
+            "--no-instructions",
+        ],
+    );
+    assert_eq!(code, 0);
+    assert!(
+        out.contains(".mcp.json: already set up for Claude Code"),
+        "{out}"
+    );
+
+    // No console running: nothing written.
+    std::fs::remove_file(dir.join(".tracepanel/console.addr")).unwrap();
+    std::fs::remove_file(dir.join(".mcp.json")).unwrap();
+    let (code, out) = agent(&dir, &["mcp", "install", "--http"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        out,
+        format!(
+            "no console runs for {}: start the app (the agent it starts serves one) or \
+             `tracepanel-agent --serve 127.0.0.1:8765`, then run this again\n",
+            dir.join(".tracepanel").display()
+        )
+    );
+    assert!(!dir.join(".mcp.json").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}

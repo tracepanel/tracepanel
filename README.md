@@ -324,6 +324,40 @@ viewer reads the trace from the store through the MCP server and loads
 nothing from the network. It leaves the values out, as the answers do,
 unless the server runs with `--values`.
 
+### Over HTTP
+
+The agent that serves the console also serves the MCP server at `/mcp` on
+the console's port, over Streamable HTTP, with the same tools and answers.
+It suits a coding agent that reaches the app only over the network, such as
+one outside a devcontainer:
+
+```bash
+tracepanel-agent --serve 127.0.0.1:8765
+claude mcp add --transport http tracepanel http://127.0.0.1:8765/mcp
+```
+
+`tracepanel-agent mcp install --http` writes the URL into each config:
+`{"type": "http", "url": …}` for Claude Code and VS Code, `{"url": …}` for
+Cursor, `url = …` for Codex. It takes the console's address from
+`.tracepanel/console.addr`. An agent an SDK starts serves the console on any
+free port, which changes when it restarts, so give it a fixed one, or keep
+stdio, the default. Options go in the URL: `?values=1` shows the values,
+`?apps=1` turns on MCP Apps, and both stay off unless the URL asks.
+
+`/mcp` answers this machine only, as the console does. It refuses a request
+from another site's page (by its `Origin`) and one whose `Host` isn't
+`localhost`, `127.0.0.1` or `[::1]`, as a DNS rebinding attack sends. When
+the console listens on other addresses, as `--serve 0.0.0.0:8765` does,
+other machines still get `403` until you start the agent with
+`TRACEPANEL_MCP_REMOTE=1`. They then send the agent's token, the one in
+`.tracepanel/agent.token` (or `TRACEPANEL_AGENT_TOKEN`) that the console
+takes too, as `Authorization: Bearer <token>`:
+
+```bash
+claude mcp add --transport http tracepanel http://devbox:8765/mcp \
+  --header "Authorization: Bearer $(cat .tracepanel/agent.token)"
+```
+
 ## Privacy
 
 Traces stay in `.tracepanel/` in your project. Add it to `.gitignore`. The

@@ -22,6 +22,7 @@ async fn console(test: &str, names: &[&str]) -> u16 {
         Reader::new(&path),
         Activity::default(),
         Some(sink),
+        None,
         names,
     ));
     port

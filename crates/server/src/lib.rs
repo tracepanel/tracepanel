@@ -136,23 +136,30 @@ async fn touch(
     next.run(request).await
 }
 
-/// Serves the console on `listener`. `names`: the host names it was told to serve on (`--serve NAME:PORT`), which a
-/// browser may send as `Host` besides those of this machine (`tracepanel_protocol::browsers`).
+/// Serves the console on `listener`: its API and UI, with `sink` a page's browser traces, and with `mcp` the MCP server
+/// (`/mcp`), which a call in use keeps the agent running for too. Each request knows its client's address
+/// (`ConnectInfo`): other machines only with the agent's token, `/mcp` only when told to. `names`: the host names it
+/// was told to serve on (`--serve NAME:PORT`), which a browser may send as `Host` besides those of this machine
+/// (`tracepanel_protocol::browsers`).
 pub async fn serve_on(
     listener: tokio::net::TcpListener,
     reader: Reader,
     activity: Activity,
     sink: Option<Sink>,
+    mcp: Option<Router>,
     names: Vec<String>,
 ) -> std::io::Result<()> {
     let access = activity.access.clone();
-    let app = match sink {
-        Some(sink) => router(reader, activity).merge(ingest(sink)),
-        None => router(reader, activity),
-    };
-    // What browsers' pages may ask, then (outside it, first) other machines only with the token, the page's browser
-    // traces (`/api/ingest`) too. A caller the token let in skips the Host check: it names this machine as it
-    // reaches it.
+    let mut app = router(reader, activity.clone());
+    if let Some(sink) = sink {
+        app = app.merge(ingest(sink));
+    }
+    if let Some(mcp) = mcp {
+        app = app.merge(mcp.layer(axum::middleware::from_fn_with_state(activity, touch)));
+    }
+    // What browsers' pages may ask, then (outside it, first) other machines only with the token: the page's browser
+    // traces (`/api/ingest`) and `/mcp` too. A caller the token let in skips the Host check: it names this machine
+    // as it reaches it.
     let app = browsers_only(app, names);
     let app = access::guarded(app, access, listener.local_addr()?.port());
     let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
