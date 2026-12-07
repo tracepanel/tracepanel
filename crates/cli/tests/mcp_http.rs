@@ -14,8 +14,18 @@ fn store(name: &str) -> PathBuf {
     dir.canonicalize().unwrap()
 }
 
+/// An agent this test started: killed when dropped, so a failed assertion doesn't leave it running.
+struct Agent(Child);
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// The agent serving a console on a free port, with `TRACEPANEL_MCP_REMOTE` as given: it and the console's address.
-fn start(dir: &Path, remote: bool) -> (Child, String) {
+fn start(dir: &Path, remote: bool) -> (Agent, String) {
     let _ = std::fs::remove_file(dir.join("console.addr"));
     let mut command = Command::new(env!("CARGO_BIN_EXE_tracepanel-agent"));
     command
@@ -31,22 +41,16 @@ fn start(dir: &Path, remote: bool) -> (Child, String) {
     } else {
         command.env_remove("TRACEPANEL_MCP_REMOTE");
     }
-    let child = command.spawn().unwrap();
+    let agent = Agent(command.spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         let text = std::fs::read_to_string(dir.join("console.addr")).unwrap_or_default();
         if let Some(address) = text.trim().strip_prefix("http://") {
-            return (child, address.trim_end_matches('/').to_owned());
+            return (agent, address.trim_end_matches('/').to_owned());
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    stop(child);
     panic!("no console.addr");
-}
-
-fn stop(mut child: Child) {
-    child.kill().unwrap();
-    child.wait().unwrap();
 }
 
 /// An `initialize` POSTed to `/mcp` with `headers`: the response's status line.
@@ -87,7 +91,7 @@ fn this_machine_always_others_with_the_opt_in_and_its_token() {
         "HTTP/1.1 403 Forbidden"
     );
     assert!(!dir.join("mcp.token").exists());
-    stop(agent);
+    drop(agent);
 
     let (agent, address) = start(&dir, true);
     let token = std::fs::read_to_string(dir.join("mcp.token")).unwrap();
@@ -114,7 +118,7 @@ fn this_machine_always_others_with_the_opt_in_and_its_token() {
         "HTTP/1.1 401 Unauthorized"
     );
     assert_eq!(initialize(&address, &[]), "HTTP/1.1 200 OK");
-    stop(agent);
+    drop(agent);
 
     // Restarted: the same token.
     let (agent, address) = start(&dir, true);
@@ -125,7 +129,7 @@ fn this_machine_always_others_with_the_opt_in_and_its_token() {
         token
     );
     assert_eq!(initialize(&address, &[&bearer]), "HTTP/1.1 200 OK");
-    stop(agent);
+    drop(agent);
 
     // Without the opt-in the token lets nobody in.
     let (agent, address) = start(&dir, false);
@@ -133,6 +137,6 @@ fn this_machine_always_others_with_the_opt_in_and_its_token() {
         initialize(&address, &["Host: dev.example:8765", &bearer]),
         "HTTP/1.1 401 Unauthorized"
     );
-    stop(agent);
+    drop(agent);
     std::fs::remove_dir_all(dir).unwrap();
 }
