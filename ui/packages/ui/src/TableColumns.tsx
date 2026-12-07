@@ -36,7 +36,7 @@ export const HEAD_TEXT =
  * One header for every list, the logs' too: a header cell's height, type and padding. The table's own text is
  * `text-base`. On white, lower and lighter type on a quiet band, the rows carry the weight.
  */
-const HEAD_CELL = `h-10 px-5 first:pl-6 light:h-[2.125rem] ${HEAD_TEXT}`;
+const HEAD_CELL = `h-10 px-5 first:pl-6 phone:px-3 phone:first:pl-4 light:h-[2.125rem] ${HEAD_TEXT}`;
 
 /**
  * How tall a list's rows are: `default` for the lists of records a reader scans a row at a time, `compact` for a
@@ -47,10 +47,10 @@ export type Density = "default" | "compact" | "dense";
 // On white every list's text is 13px (monospace a half step smaller, as it reads larger), the records' rows 36px.
 const LIGHT_TEXT = "light:text-sm light:[&_.font-mono]:text-[0.78125rem]";
 const BODY_CELLS = new Map<Density, string>([
-  ["default", `px-5 py-3 first:pl-6 light:py-2 ${LIGHT_TEXT}`],
-  ["compact", `px-5 py-1.5 first:pl-6 ${LIGHT_TEXT}`],
+  ["default", `px-5 py-3 first:pl-6 phone:px-3 phone:first:pl-4 light:py-2 ${LIGHT_TEXT}`],
+  ["compact", `px-5 py-1.5 first:pl-6 phone:px-3 phone:first:pl-4 ${LIGHT_TEXT}`],
   // Beside the panel's waterfall: a row of a line, as the tree's rows are.
-  ["dense", `h-[1.625rem] px-5 py-0.5 first:pl-6 ${LIGHT_TEXT}`],
+  ["dense", `h-[1.625rem] px-5 py-0.5 first:pl-6 phone:px-3 phone:first:pl-4 ${LIGHT_TEXT}`],
 ]);
 
 /** A body cell's padding at the list's density: the same sides for every list, the height by density. */
@@ -64,6 +64,8 @@ export const MENU_REM = 2.25;
 /** The narrowest a column gets, and what the column that takes the rest keeps at least. */
 const MIN_WIDTH = 40;
 const MIN_REST = 160;
+/** The share of a narrow table's room the column that takes the rest keeps at least. */
+const REST_SHARE = 0.45;
 /** The arrow keys move the edge as a drag would. */
 const KEY_STEPS = new Map([
   ["ArrowLeft", -16],
@@ -269,14 +271,18 @@ function floorOf(spec: ColumnSpec, type: HeadType | undefined): number {
 }
 
 /** A column's width in px: as dragged, or by default; the column that takes the rest at its minimum. */
-function wantedWidth(columns: Columns, spec: ColumnSpec, rem: number, type: HeadType | undefined): number {
-  const width = spec.width === undefined ? restMin(spec, rem) : (columns.widthOf(spec.id) ?? spec.width * rem);
+function wantedWidth(columns: Columns, spec: ColumnSpec, rem: number, type: HeadType | undefined, room = 0): number {
+  const width = spec.width === undefined ? restMin(spec, rem, room) : (columns.widthOf(spec.id) ?? spec.width * rem);
   return Math.max(width, floorOf(spec, type));
 }
 
-/** What the column that takes the rest keeps at least, in px. */
-function restMin(spec: ColumnSpec | undefined, rem: number): number {
-  return Math.max(MIN_REST, (spec?.min ?? 0) * rem);
+/**
+ * What the column that takes the rest keeps at least, in px: on a narrow screen (a phone) never more than its share
+ * of the room, so the name column stays and the other columns go instead.
+ */
+function restMin(spec: ColumnSpec | undefined, rem: number, room = 0): number {
+  const least = Math.max(MIN_REST, (spec?.min ?? 0) * rem);
+  return room > 0 ? Math.min(least, Math.round(room * REST_SHARE)) : least;
 }
 
 /**
@@ -287,7 +293,8 @@ const keepsWidth = (spec: ColumnSpec) => Boolean(spec.fixed || spec.num);
 
 /**
  * The shown columns that fit in `room`: while they don't, the ones that may be left out go, the highest `drop`
- * first. Before the table is measured, all of them.
+ * first; on a screen narrower still (a phone), the others too, from the end, but never the column that takes the
+ * rest, a required one or one the reader showed. Before the table is measured, all of them.
  */
 function fitting<S extends ColumnSpec>(
   columns: Columns,
@@ -300,9 +307,12 @@ function fitting<S extends ColumnSpec>(
   const droppable = shown
     .filter((spec) => spec.drop !== undefined && !columns.chosen(spec.id))
     .sort((a, b) => (b.drop ?? 0) - (a.drop ?? 0));
+  const last = shown
+    .filter((spec) => spec.drop === undefined && spec.width !== undefined && !spec.required && !columns.chosen(spec.id))
+    .reverse();
   let kept = [...shown];
-  const wanted = () => kept.reduce((total, spec) => total + wantedWidth(columns, spec, rem, type), 0);
-  for (const spec of droppable) {
+  const wanted = () => kept.reduce((total, spec) => total + wantedWidth(columns, spec, rem, type, room), 0);
+  for (const spec of [...droppable, ...last]) {
     if (wanted() <= room) break;
     kept = kept.filter((each) => each !== spec);
   }
@@ -334,6 +344,7 @@ function fitWidths(
     restMin(
       shown.find((spec) => spec.width === undefined),
       rem,
+      room,
     );
   const scale = room > 0 && total > left ? Math.max(left, 0) / total : 1;
   const fit = (spec: ColumnSpec, width: number) =>

@@ -567,7 +567,7 @@ function DataScreen({
         onChange={setQuery}
       />
       <section
-        className="min-h-0 flex-1 overflow-y-auto px-10 pb-10"
+        className="min-h-0 flex-1 overflow-y-auto px-10 max-sm:px-4 pb-10"
         aria-label={meta.label}
         data-scroll=""
         onScroll={(event) => setScrolled(event.currentTarget.scrollTop > 40)}

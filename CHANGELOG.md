@@ -4,6 +4,9 @@
 
 ### Added
 
+- The console and the panel work on a phone: lists keep their name column,
+  dialogs open full screen, the panel spans the screen's bottom with a drag
+  tab, and controls take a fingertip's tap.
 - `tracepanel-agent mcp install` sets the MCP server up for Claude Code,
   Cursor, VS Code and Codex in the project, with when to use it in
   `AGENTS.md` and `CLAUDE.md`. `mcp uninstall` takes it out.

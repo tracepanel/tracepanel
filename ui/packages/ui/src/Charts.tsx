@@ -501,7 +501,7 @@ export function CallsChart({
       items={items}
       hidden={hidden}
       onToggle={toggle}
-      extra={onSelect ? <span className="pl-1.5 font-normal">drag to zoom</span> : null}
+      extra={onSelect ? <span className="pl-1.5 font-normal [@media(hover:none)]:hidden">drag to zoom</span> : null}
     />
   );
   return (
@@ -752,7 +752,7 @@ export function LogsChart({
       items={LOG_LEVELS}
       hidden={hidden}
       onToggle={toggle}
-      extra={onSelect ? <span className="pl-1.5 font-normal">drag to zoom</span> : null}
+      extra={onSelect ? <span className="pl-1.5 font-normal [@media(hover:none)]:hidden">drag to zoom</span> : null}
     />
   );
   return (

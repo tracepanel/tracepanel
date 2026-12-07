@@ -94,7 +94,7 @@ export function AppPage({ service, source }: { service: string; source: DataSour
   const { app, roles } = useAppPage(service, source);
   if (app === undefined) return <Loading />;
   return (
-    <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-7 px-10 pt-7 pb-16 *:min-w-0">
+    <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-7 px-10 max-sm:px-4 pt-7 pb-16 *:min-w-0">
       <AppHeader service={service} roles={roles} />
       <AppDetails app={app} links={consoleLinks()} />
     </div>

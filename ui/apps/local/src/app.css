@@ -2476,3 +2476,18 @@ body {
     display: none;
   }
 }
+
+/* The panel on a phone: the names have the room. A record's age goes (its tooltip and details keep it), the
+   tree's mark columns are as wide as what they hold. */
+@media (max-width: 40rem) and (pointer: coarse) {
+  .panel-wf .tp-record-ago {
+    display: none;
+  }
+  .panel-wf .tp-map-row:not(.tp-record):not([data-root]) > .tp-map-name > .tp-map-chips {
+    width: auto;
+    margin-right: 0;
+  }
+  .panel-wf .tp-map-row:not(.tp-record) .tp-map-slot:is([data-slot="status"], [data-slot="logs"]) {
+    width: auto;
+  }
+}
