@@ -464,3 +464,15 @@ for (const scheme of ["dark", "light"] as const) {
     });
   }
 }
+
+test("a narrow window that isn't a phone's keeps a list's columns without a `drop`: Services keeps Last", async ({
+  page,
+}) => {
+  // Wider than a phone (40rem): only the columns that may go for room go (Services has none).
+  await page.setViewportSize({ width: 900, height: 900 });
+  await open(page, "/#/services");
+
+  await expect(header(page, "Service")).toBeVisible();
+  await expect(header(page, "Errors")).toBeVisible();
+  await expect(header(page, "Last")).toBeVisible();
+});

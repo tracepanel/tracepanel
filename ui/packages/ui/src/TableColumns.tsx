@@ -312,11 +312,20 @@ function fitting<S extends ColumnSpec>(
     .reverse();
   let kept = [...shown];
   const wanted = () => kept.reduce((total, spec) => total + wantedWidth(columns, spec, rem, type, room), 0);
-  for (const spec of [...droppable, ...last]) {
+  // The ones without a `drop` go on a phone only (as `phone:` in theme.css): elsewhere a narrow box keeps them.
+  for (const spec of [...droppable, ...(onPhone() ? last : [])]) {
     if (wanted() <= room) break;
     kept = kept.filter((each) => each !== spec);
   }
   return kept;
+}
+
+/** A phone's screen, as the `phone:` variant (theme.css) has it: a narrow console, or a narrow touch screen. */
+function onPhone(): boolean {
+  if (typeof window === "undefined") return false;
+  const narrow = window.matchMedia("(max-width: 40rem)").matches;
+  const embedded = document.documentElement.hasAttribute("data-embedded");
+  return narrow && (!embedded || window.matchMedia("(pointer: coarse)").matches);
 }
 
 /**
