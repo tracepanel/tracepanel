@@ -110,9 +110,18 @@ pub struct Served {
     pub row: Value,
 }
 
-/// Other projects' traces for the calls of a trace no trace here answered. Only the console asks other agents;
-/// elsewhere none.
+/// Other projects' traces for the calls of a trace no trace here answered: their agents asked (`Neighbours`), or
+/// none (`no_remote`).
 pub type Remote<'a> = &'a dyn Fn(&str) -> ServedCalls;
+
+/// The agents of the other projects on this machine, as the console and the MCP server both ask them: which of their
+/// traces served the calls of a trace no trace here answered.
+pub trait Neighbours: Send + Sync {
+    /// Their traces for the calls of trace `id` that no trace here answered (what a `Remote` answers).
+    fn served(&self, reader: &Reader, id: &str) -> ServedCalls;
+    /// The projects whose agent was to be asked since `since` and didn't answer in time, with their consoles.
+    fn silent_since(&self, since: std::time::Instant) -> Vec<(String, String)>;
+}
 
 /// What `Remote` answers: a failed read of the store fails the chain, it doesn't look like no calls.
 pub type ServedCalls = rusqlite::Result<Vec<Served>>;

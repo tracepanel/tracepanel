@@ -2128,6 +2128,7 @@ dependencies = [
 name = "tracepanel-mcp"
 version = "0.17.0"
 dependencies = [
+ "axum",
  "base64",
  "flate2",
  "regex",

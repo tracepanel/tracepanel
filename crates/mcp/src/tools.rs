@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tracepanel_store_local::{
-    Chain, ReadError, Selection, call_summary, chain_issues, log_summary, no_remote, search,
+    Chain, Member, ReadError, Selection, call_summary, chain_issues, log_summary, search,
 };
 
 const SEARCH: &str = "Search: free text and filters, e.g. `route:/api/* status>=500`, `has:n+1 duration>200ms`, \
@@ -477,6 +477,7 @@ impl From<String> for Answer {
 
 /// A known tool's answer; `None` for a tool that isn't one.
 pub(crate) fn call(server: &Server, name: &str, args: &Value) -> Option<Result<Answer, Refusal>> {
+    let started = Instant::now();
     let answer = match name {
         "find_traces" => find_traces(server, args),
         "get_trace" => get_trace(server, args).map(Answer::from),
@@ -498,9 +499,35 @@ pub(crate) fn call(server: &Server, name: &str, args: &Value) -> Option<Result<A
         _ => return None,
     };
     Some(answer.map(|answer| Answer {
-        text: fit(answer.text),
+        text: with_silent(fit(answer.text), &server.silent_since(started)),
         structured: answer.structured,
     }))
+}
+
+/// The answer saying which other projects' agents didn't answer in time, their traces left out of the chain: before
+/// its console link, which ends it.
+fn with_silent(mut answer: String, silent: &[(String, String)]) -> String {
+    if silent.is_empty() {
+        return answer;
+    }
+    let agents: Vec<String> = silent
+        .iter()
+        .map(|(project, console)| format!("{project} ({console})"))
+        .collect();
+    let note = format!(
+        "\nnote: the agent of {} didn't answer in time: its traces down the chain are left out",
+        agents.join(", ")
+    );
+    let at = answer.rfind("\n\nconsole").unwrap_or(answer.len());
+    answer.insert_str(at, &note);
+    answer
+}
+
+/// The console of the project another project's trace in a chain is in: its agent's, as the console links it. None
+/// for this project's traces.
+fn neighbour_console(member: &Member) -> Option<Console> {
+    let console = member.row.as_ref()?["console"].as_str()?.to_owned();
+    Some(Console(Some(console)))
 }
 
 fn check_tool(server: &Server, args: &Value) -> Result<Answer, Refusal> {
@@ -671,9 +698,7 @@ fn shown(server: &Server, doc: &Value, focus: Focus) -> Result<String, Refusal> 
         search::now_us(),
         &|id| document(server, id).ok(),
     );
-    let chain = server
-        .reader
-        .chain(compact::text(doc, "id"), true, &no_remote)?;
+    let chain = server.chain(compact::text(doc, "id"), true)?;
     if let Some(chain) = &chain {
         if let Some(section) = chain_section(chain, compact::text(doc, "id")) {
             answer.push_str(&format!("\n\n{section}"));
@@ -763,7 +788,7 @@ fn chain_profiles(
     kind: Kind,
     top: usize,
 ) -> Result<Option<String>, Refusal> {
-    let Some(chain) = server.reader.chain(id, true, &no_remote)? else {
+    let Some(chain) = server.chain(id, true)? else {
         return Ok(None);
     };
     let apps = profiled_chain(&chain, kind);
@@ -789,7 +814,18 @@ fn chain_profiles(
         } else {
             compact::trace_head(docs[0])
         };
-        out.push_str(&format!("\n\n{app} · {what} · {}\n{body}", ids.join(", ")));
+        out.push_str(&format!("\n\n{app} · {what} · {}", ids.join(", ")));
+        // Another project's: its profile is in that project's console.
+        let link = chain
+            .members
+            .iter()
+            .find(|member| member.id() == ids[0])
+            .and_then(neighbour_console)
+            .and_then(|console| console.profile(ids[0], kind == Kind::Memory));
+        if let Some(link) = link {
+            out.push_str(&format!(" · in its project's console: {link}"));
+        }
+        out.push_str(&format!("\n{body}"));
     }
     Ok(Some(out))
 }
@@ -847,7 +883,7 @@ fn compare_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
         if chains.contains(&format!("get_profile id:{id}")) {
             continue;
         }
-        let chain = server.reader.chain(id, true, &no_remote)?;
+        let chain = server.chain(id, true)?;
         if chain.is_some_and(|chain| !profiled_chain(&chain, Kind::Cpu).is_empty()) {
             chains.push(format!("get_profile id:{id}"));
         }
@@ -1019,8 +1055,7 @@ fn flag(args: &Value, key: &str, default: bool) -> bool {
 fn scope_args(server: &Server, args: &Value) -> Result<(String, Chain, Selection), Refusal> {
     let id = string(args, "trace");
     let chain = server
-        .reader
-        .chain(&id, flag(args, "chain", true), &no_remote)?
+        .chain(&id, flag(args, "chain", true))?
         .ok_or_else(|| Refusal(format!("No trace {id}: find_traces lists the recent ones.")))?;
     let selection = Selection {
         targets: string(args, "span")
@@ -1165,6 +1200,7 @@ fn chain_section(chain: &Chain, id: &str) -> Option<String> {
         compact::count(chain.members.len() as i64 - 1, "trace", "traces"),
         apps.join(", ")
     );
+    out.push_str(&neighbours_lines(chain));
     let profiled = profiled_chain(chain, Kind::Cpu);
     if !profiled.is_empty() {
         let traces: usize = profiled.iter().map(|(_, docs)| docs.len()).sum();
@@ -1198,6 +1234,45 @@ fn chain_section(chain: &Chain, id: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// How many of another project's traces in a chain are named, each with its link into that project's console.
+const NEIGHBOUR_TRACES: usize = 3;
+
+/// The traces of a chain that other projects' agents hold, by project: how many, the first few with their link into
+/// that project's console. Empty when the chain stays in this project.
+fn neighbours_lines(chain: &Chain) -> String {
+    let mut projects: Vec<(&str, Vec<&Member>)> = Vec::new();
+    for member in &chain.members[1..] {
+        let Some(project) = member.project.as_deref() else {
+            continue;
+        };
+        match projects.iter_mut().find(|(each, _)| *each == project) {
+            Some((_, members)) => members.push(member),
+            None => projects.push((project, vec![member])),
+        }
+    }
+    let mut out = String::new();
+    for (project, members) in projects {
+        out.push_str(&format!(
+            "\nin project {project}, from its agent: {}",
+            compact::count(members.len() as i64, "trace", "traces")
+        ));
+        for member in members.iter().take(NEIGHBOUR_TRACES) {
+            let link = neighbour_console(member)
+                .and_then(|console| console.trace(member.id(), None, None))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "\n  {}  {} → {link}",
+                member.id(),
+                compact::trace_head(&member.doc)
+            ));
+        }
+        if members.len() > NEIGHBOUR_TRACES {
+            out.push_str(&format!("\n  … {} more", members.len() - NEIGHBOUR_TRACES));
+        }
+    }
+    out
 }
 
 /// The kinds of span that call another service, which answers with a trace when it records them.

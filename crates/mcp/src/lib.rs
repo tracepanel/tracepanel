@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tracepanel_store_local::Reader;
+use tracepanel_store_local::{Chain, Neighbours, Reader, Remote, ServedCalls};
 
 const INSTRUCTIONS: &str = "Tracepanel records what the app does on each request, task and command: SQL, errors, \
     logs, timings; and finds issues in it (N+1 and duplicate queries, slow queries, long transactions, exceptions) \
@@ -66,13 +66,16 @@ pub struct Server {
     snapshot_file: Option<SnapshotFile>,
     /// MCP Apps (`--apps`): the trace viewer, for clients that render it.
     apps: Option<apps::Apps>,
+    /// The agents of the other projects on this machine, asked as the console asks them: a chain of calls goes on
+    /// into their stores.
+    neighbours: Option<Arc<dyn Neighbours>>,
 }
 
 /// A trace shared as one HTML file, as the console's Share makes it:
 /// `tracepanel_server::snapshot_file`, given by the binary (the console's UI is the server's): the store, the trace,
-/// with values, the query plans, this agent's console. None when the trace isn't stored.
+/// with values, the query plans, the other projects' traces down its calls. None when the trace isn't stored.
 pub type SnapshotFile =
-    fn(&Reader, &str, bool, Option<&Value>, Option<&str>) -> Result<Option<String>, String>;
+    fn(&Reader, &str, bool, Option<&Value>, Remote) -> Result<Option<String>, String>;
 
 impl Server {
     /// The server for the store in `dir` (`.tracepanel`).
@@ -87,7 +90,40 @@ impl Server {
             app_url: None,
             snapshot_file: None,
             apps: None,
+            neighbours: None,
         }
+    }
+
+    /// The other projects' agents on this machine (`tracepanel_server::neighbors::Asking`, given by the binary): the
+    /// traces down a chain of calls that their stores hold come into the answers, as in the console.
+    pub fn with_neighbours(mut self, neighbours: Arc<dyn Neighbours>) -> Self {
+        self.neighbours = Some(neighbours);
+        self
+    }
+
+    /// Other projects' traces for the calls of trace `id` that no trace here answered: their agents asked.
+    pub(crate) fn served(&self, id: &str) -> ServedCalls {
+        match &self.neighbours {
+            Some(neighbours) => neighbours.served(&self.reader, id),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// A trace's chain of calls (the trace alone without `whole`), into the other projects' stores too.
+    pub(crate) fn chain(
+        &self,
+        id: &str,
+        whole: bool,
+    ) -> Result<Option<Chain>, tracepanel_store_local::Error> {
+        self.reader.chain(id, whole, &|owner| self.served(owner))
+    }
+
+    /// The other projects' agents asked since `since` that didn't answer in time: (project, console).
+    pub(crate) fn silent_since(&self, since: std::time::Instant) -> Vec<(String, String)> {
+        self.neighbours
+            .as_ref()
+            .map(|neighbours| neighbours.silent_since(since))
+            .unwrap_or_default()
     }
 
     /// MCP Apps on (`--apps`): `get_trace`, `compare_traces` and `report` show the trace in the chat of a client that
@@ -134,6 +170,7 @@ impl Clone for Server {
             Self::new(self.dir.clone(), self.values).with_app_url(self.app_url.clone());
         server.snapshot_file = self.snapshot_file;
         server.apps = self.apps.clone();
+        server.neighbours = self.neighbours.clone();
         server
     }
 }

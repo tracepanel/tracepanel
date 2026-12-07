@@ -21,6 +21,8 @@
 - MCP Apps, off by default (`mcp --apps`): `get_trace`, `compare_traces` and
   `report` show the trace in chat apps that render them, such as Claude and
   ChatGPT. Other clients get the same text.
+- MCP: answers follow a chain of calls into other projects on this machine
+  through their agents, as the console does, with their console links.
 
 ### Changed
 
