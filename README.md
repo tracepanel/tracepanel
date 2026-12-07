@@ -176,10 +176,13 @@ TRACEPANEL_AGENT_TOKEN=$(cat .tracepanel/agent.token) docker compose up
 ```
 
 On Linux, the Docker bridge's address, such as `tcp:172.17.0.1:7701`, keeps
-the rest of the network out. This machine needs no token. To open the
-console from another machine, open its address once with `?token=` and the
-token. The console moves it into a cookie for its port. OpenTelemetry
-exporters send it as a header:
+the rest of the network out. OrbStack on macOS brings a container's calls to
+`host.docker.internal` from `127.0.0.1`, so there the agent can stay on
+`127.0.0.1` and needs no token. This machine never needs one.
+
+To open the console from another machine, open its address once with
+`?token=` and the token. The console moves it into a cookie for its port.
+OpenTelemetry exporters send it as a header:
 `OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>`. To pick the
 token yourself, set `TRACEPANEL_AGENT_TOKEN` for the agent too.
 
