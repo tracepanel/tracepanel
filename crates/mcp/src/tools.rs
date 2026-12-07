@@ -289,13 +289,15 @@ fn output_schema(name: &str) -> Option<Value> {
         },
         "required": ["fingerprint", "kind", "title", "culprit"],
     });
+    // Where it is in the console, as the text's links say; null when the console isn't running.
+    let link = json!({"type": ["string", "null"]});
     let side = json!({
         "type": "object",
         "properties": {
             "id": {"type": "string"}, "duration_us": {"type": "integer"}, "sql": {"type": "integer"},
-            "status": {"type": "string"}, "issues": {"type": "integer"},
+            "status": {"type": "string"}, "issues": {"type": "integer"}, "console_url": link,
         },
-        "required": ["id", "duration_us", "sql", "status", "issues"],
+        "required": ["id", "duration_us", "sql", "status", "issues", "console_url"],
     });
     Some(match name {
         "find_traces" => json!({
@@ -308,10 +310,13 @@ fn output_schema(name: &str) -> Option<Value> {
                     "route": {"type": ["string", "null"]}, "status": {"type": "string"},
                     "http_status": {"type": ["integer", "null"]}, "duration_us": {"type": "integer"},
                     "sql": {"type": "integer"}, "issue_kinds": strings, "start_us": {"type": "integer"},
+                    "console_url": link,
                 },
-                "required": ["id", "kind", "name", "status", "duration_us", "sql", "issue_kinds", "start_us"],
-            }}},
-            "required": ["traces"],
+                "required": [
+                    "id", "kind", "name", "status", "duration_us", "sql", "issue_kinds", "start_us", "console_url",
+                ],
+            }}, "console": link},
+            "required": ["traces", "console"],
         }),
         "compare_traces" => json!({
             "type": "object",
@@ -331,8 +336,9 @@ fn output_schema(name: &str) -> Option<Value> {
                     "properties": {"statement": {"type": "string"}, "before": {"type": "integer"}, "after": {"type": "integer"}},
                     "required": ["statement", "before", "after"],
                 }},
+                "console": link,
             },
-            "required": ["before", "after", "issues", "statements"],
+            "required": ["before", "after", "issues", "statements", "console"],
         }),
         "check" => json!({
             "type": "object",
@@ -357,11 +363,13 @@ fn output_schema(name: &str) -> Option<Value> {
                             },
                             "required": ["rule", "status", "text", "trace"],
                         }},
+                        "console_url": link,
                     },
-                    "required": ["endpoint", "verdict", "traces", "results"],
+                    "required": ["endpoint", "verdict", "traces", "results", "console_url"],
                 }},
+                "console": link,
             },
-            "required": ["verdict", "endpoints"],
+            "required": ["verdict", "endpoints", "console"],
         }),
         "report" => {
             let side = json!({
@@ -369,9 +377,9 @@ fn output_schema(name: &str) -> Option<Value> {
                 "properties": {
                     "id": {"type": "string"}, "duration_us": {"type": "integer"}, "sql": {"type": "integer"},
                     "status": {"type": "string"}, "http_status": {"type": ["integer", "null"]},
-                    "issues": {"type": "integer"}, "link": {"type": ["string", "null"]},
+                    "issues": {"type": "integer"}, "console_url": link,
                 },
-                "required": ["id", "duration_us", "sql", "status", "http_status", "issues", "link"],
+                "required": ["id", "duration_us", "sql", "status", "http_status", "issues", "console_url"],
             });
             let placed = json!({
                 "type": "object",
@@ -409,10 +417,11 @@ fn output_schema(name: &str) -> Option<Value> {
                     },
                     "values": {"type": "boolean"},
                     "markdown": {"type": "string"},
+                    "console": link,
                 },
                 "required": [
                     "title", "summary", "endpoint", "before", "after", "issues", "statements", "files", "values",
-                    "markdown",
+                    "markdown", "console",
                 ],
             })
         }
@@ -515,25 +524,42 @@ fn check_tool(server: &Server, args: &Value) -> Result<Answer, Refusal> {
         ..check::Request::default()
     };
     let mut report = check::check(&server.dir, &request).map_err(Refusal)?;
-    report
-        .text
-        .push_str(&format!("\n\n{}", check_links(server, &report.structured)));
+    let links = check_links(server, &mut report.structured);
+    report.text.push_str(&format!("\n\n{links}"));
     Ok(Answer {
         text: report.text,
         structured: Some(report.structured),
     })
 }
 
-/// Where a check's endpoints are in the console: the newest trace of each that failed (each that passed, when none
-/// did), on the tab of what broke: its error, its new issues, else its call tree.
-fn check_links(server: &Server, structured: &Value) -> String {
+/// Where a check's endpoints are in the console: the newest trace of each, on the tab of what broke (its error, its
+/// new issues, else its call tree). The text names those that failed (each that passed, when none did); the JSON gets
+/// each endpoint's as `console_url`, and the first named as `console`, for clients that show the model the JSON.
+fn check_links(server: &Server, structured: &mut Value) -> String {
     let console = server.console();
-    if console.0.is_none() {
-        return links::NOT_RUNNING.to_owned();
-    }
     let endpoints = structured["endpoints"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
+        .as_array_mut()
+        .map_or(&mut [][..], Vec::as_mut_slice);
+    for endpoint in endpoints.iter_mut() {
+        let broke = |rule: &str| {
+            endpoint["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|result| result["rule"] == rule && result["status"] == "fail")
+        };
+        let tab = if broke("no_errors") {
+            "error"
+        } else if broke("no_new_issues") {
+            "issues"
+        } else {
+            "tree"
+        };
+        let link = endpoint["traces"][0]
+            .as_str()
+            .and_then(|id| console.trace(id, Some(tab), None));
+        endpoint["console_url"] = json!(link);
+    }
     let failed = |endpoint: &&Value| endpoint["verdict"] == "FAIL";
     let shown: Vec<&Value> = if endpoints.iter().any(|endpoint| failed(&endpoint)) {
         endpoints.iter().filter(failed).collect()
@@ -544,25 +570,17 @@ fn check_links(server: &Server, structured: &Value) -> String {
         .iter()
         .take(5)
         .filter_map(|endpoint| {
-            let broke = |rule: &str| {
-                endpoint["results"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|result| result["rule"] == rule && result["status"] == "fail")
-            };
-            let tab = if broke("no_errors") {
-                "error"
-            } else if broke("no_new_issues") {
-                "issues"
-            } else {
-                "tree"
-            };
-            let id = endpoint["traces"][0].as_str()?;
-            let link = console.trace(id, Some(tab), None)?;
-            Some((compact::text(endpoint, "endpoint").to_owned(), link))
+            let link = endpoint["console_url"].as_str()?;
+            Some((
+                compact::text(endpoint, "endpoint").to_owned(),
+                link.to_owned(),
+            ))
         })
         .collect();
+    structured["console"] = json!(lines.first().map(|(_, link)| link));
+    if console.0.is_none() {
+        return links::NOT_RUNNING.to_owned();
+    }
     match lines.as_slice() {
         [(_, link)] => format!("console: {link}"),
         _ => {
@@ -627,10 +645,9 @@ fn find_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
             .collect(),
         "No traces match.",
     );
-    let text = format!(
-        "{text}\n\n{}",
-        Console::line(server.console().list("traces", &query))
-    );
+    let console = server.console();
+    let list = console.list("traces", &query);
+    let text = format!("{text}\n\n{}", Console::line(list.clone()));
     let traces: Vec<Value> = page
         .items
         .iter()
@@ -641,12 +658,13 @@ fn find_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
                 "http_status": row["http_status"], "duration_us": compact::int(row, "duration"),
                 "sql": compact::int(row, "queries"), "issue_kinds": row["issue_kinds"],
                 "start_us": compact::int(row, "start"),
+                "console_url": console.trace(compact::text(row, "id"), None, None),
             })
         })
         .collect();
     Ok(Answer {
         text,
-        structured: Some(json!({"traces": traces})),
+        structured: Some(json!({"traces": traces, "console": list})),
     })
 }
 
@@ -840,7 +858,7 @@ fn compare_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
     let (old, new) = (required(args, "before")?, required(args, "after")?);
     let before = document(server, &old)?;
     let after = document(server, &new)?;
-    let (mut answer, structured) = compact::compare(&before, &after);
+    let (mut answer, mut structured) = compact::compare(&before, &after);
     // Their profiles are their own: those of the traces down their calls are get_profile's.
     let mut chains = Vec::new();
     for id in [&old, &new] {
@@ -859,10 +877,11 @@ fn compare_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
         ));
     }
     let console = server.console();
-    match (
+    let (before_link, after_link) = (
         console.trace(&old, Some(links::trace_tab(&before)), None),
         console.trace(&new, Some(links::trace_tab(&after)), None),
-    ) {
+    );
+    match (&before_link, &after_link) {
         (Some(before), Some(after)) => {
             answer.push_str(&format!(
                 "\n\nconsole before: {before}\nconsole after:  {after}"
@@ -870,6 +889,10 @@ fn compare_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
         }
         _ => answer.push_str(&format!("\n\n{}", links::NOT_RUNNING)),
     }
+    // The links for clients that show the model the JSON, not the text.
+    structured["before"]["console_url"] = json!(before_link);
+    structured["after"]["console_url"] = json!(after_link);
+    structured["console"] = json!(after_link);
     Ok(Answer {
         text: answer,
         structured: Some(structured),

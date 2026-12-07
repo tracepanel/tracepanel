@@ -845,6 +845,17 @@ list_calls: console: http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=sq
 search_logs: console: http://127.0.0.1:8765/#/logs?q=level%3E%3Dwarning
 search_logs: console: http://127.0.0.1:8765/#/t/01M4GPC1ESW50X1ZHJJ3ZNP7VM?tab=logs"
     );
+
+    // In the JSON too, for clients that show the model that, not the text.
+    let checked = tool_result(&server, "check", json!({"trace": N_PLUS_ONE})).await;
+    let link = "http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=issues";
+    assert_eq!(
+        (
+            &checked["structuredContent"]["console"],
+            &checked["structuredContent"]["endpoints"][0]["console_url"]
+        ),
+        (&json!(link), &json!(link))
+    );
 }
 
 #[tokio::test]
@@ -1722,7 +1733,10 @@ async fn tool_result(server: &Server, name: &str, arguments: Value) -> Value {
 
 #[tokio::test]
 async fn compare_and_find_give_json_too() {
-    let server = Server::new(store("structured", &examples()), false);
+    let dir = store("structured", &examples());
+    // The console's links go into the JSON too: a client may show the model that, not the text.
+    std::fs::write(dir.join("console.addr"), "http://127.0.0.1:8765/\n").unwrap();
+    let server = Server::new(dir, false);
 
     let compared = tool_result(
         &server,
@@ -1741,9 +1755,15 @@ async fn compare_and_find_give_json_too() {
     assert_eq!(
         (&structured["before"], &structured["after"]),
         (
-            &json!({"id": N_PLUS_ONE, "duration_us": 27637, "sql": 151, "status": "ok", "issues": 3}),
-            &json!({"id": FIXED, "duration_us": 6032, "sql": 2, "status": "ok", "issues": 0}),
+            &json!({"id": N_PLUS_ONE, "duration_us": 27637, "sql": 151, "status": "ok", "issues": 3,
+                    "console_url": format!("http://127.0.0.1:8765/#/t/{N_PLUS_ONE}?tab=issues")}),
+            &json!({"id": FIXED, "duration_us": 6032, "sql": 2, "status": "ok", "issues": 0,
+                    "console_url": format!("http://127.0.0.1:8765/#/t/{FIXED}?tab=tree")}),
         )
+    );
+    assert_eq!(
+        structured["console"],
+        format!("http://127.0.0.1:8765/#/t/{FIXED}?tab=tree")
     );
     assert_eq!(
         structured["issues"]["fixed"][0],
@@ -1789,7 +1809,12 @@ async fn compare_and_find_give_json_too() {
             "id": ERROR, "kind": "http", "name": "GET /error/", "method": "GET", "path": "/error/",
             "route": "/error/", "status": "error", "http_status": 500, "duration_us": 29153, "sql": 1,
             "issue_kinds": ["error"], "start_us": "<start>",
+            "console_url": format!("http://127.0.0.1:8765/#/t/{ERROR}"),
         }])
+    );
+    assert_eq!(
+        found["structuredContent"]["console"],
+        "http://127.0.0.1:8765/#/traces?q=trace%3A01M4GPC3BF07PDY3T2QJEPN5YZ"
     );
 }
 
@@ -1859,6 +1884,14 @@ rules: the ones given; no errors and no new issues unless set false
     );
     assert_eq!(failed["isError"], false);
     assert_eq!(failed["structuredContent"]["verdict"], "FAIL");
+    // No console running: no links.
+    assert_eq!(
+        (
+            &failed["structuredContent"]["console"],
+            &failed["structuredContent"]["endpoints"][0]["console_url"]
+        ),
+        (&Value::Null, &Value::Null)
+    );
     assert_eq!(
         failed["structuredContent"]["endpoints"][0]["results"][4],
         json!({"rule": "sql_max", "status": "fail", "text": "sql 151 > 10 (rules)", "trace": N_PLUS_ONE})
@@ -2343,12 +2376,12 @@ Show this to the user. Also in `<dir>/reports/<date>-fix-n-plus-1-in-the-post-li
             &json!("GET /: 151 → 2 SQL, 28 ms → 6 ms, 3 N+1 fixed"),
             &json!({
                 "id": N_PLUS_ONE, "duration_us": 27637, "sql": 151, "status": "ok", "http_status": 200, "issues": 3,
-                "link": "http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=issues",
+                "console_url": "http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=issues",
             }),
             &json!({
                 "id": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "duration_us": 6032, "sql": 2, "status": "ok",
                 "http_status": 200, "issues": 0,
-                "link": "http://127.0.0.1:8765/#/t/01M4GPC1ESW50X1ZHJJ3ZNP7V3?tab=tree",
+                "console_url": "http://127.0.0.1:8765/#/t/01M4GPC1ESW50X1ZHJJ3ZNP7V3?tab=tree",
             }),
         )
     );
@@ -2472,7 +2505,7 @@ Show this to the user. Also in `<dir>/reports/<date>-get/report.md`."
     assert_eq!(
         (
             &result["structuredContent"]["summary"],
-            &result["structuredContent"]["after"]["link"],
+            &result["structuredContent"]["after"]["console_url"],
             result["structuredContent"]["issues"]["new"]
                 .as_array()
                 .unwrap()
