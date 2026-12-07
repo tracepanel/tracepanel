@@ -472,7 +472,8 @@ interface Row {
 }
 
 const NUMBER_COLUMNS: DataColumn<Row>[] = [
-  { id: "label", label: "", required: true, className: "text-muted-foreground", cell: (row) => row.label },
+  // A few short words: the numbers keep the room, Change too in the page's narrow column.
+  { id: "label", label: "", required: true, min: 9, className: "text-muted-foreground", cell: (row) => row.label },
   { id: "before", label: "Before", width: 8, num: true, cell: (row) => row.before },
   { id: "after", label: "After", width: 8, num: true, cell: (row) => row.after },
   {

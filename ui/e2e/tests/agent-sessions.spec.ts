@@ -112,7 +112,7 @@ test("a session reads top to bottom: each call a step, with its verdict, traces,
   await row.click();
   await expect(page).toHaveURL(new RegExp(`#/agent/${session}$`));
   await expect(page.getByRole("heading", { level: 1 })).toContainText("claude-code 2.1.3");
-  await expect(page.getByText("5 calls · 1 request · 1 check failed · 1 report · 1 note")).toBeVisible();
+  await expect(page.getByText("5 calls · 1 request · 1 check failed · 1 report · 2 notes")).toBeVisible();
 
   const steps = page.getByRole("list", { name: "Session timeline" }).locator(":scope > li");
   await expect(steps).toHaveCount(5);
@@ -138,6 +138,8 @@ test("a session reads top to bottom: each call a step, with its verdict, traces,
   const compare = steps.nth(2);
   await expect(compare).toContainText("151 → 2 SQL");
   await expect(compare.getByRole("row", { name: /SQL queries/ })).toContainText("-99%");
+  // At 1440 px the page's column has room for every number: Change stays.
+  await expect(compare.getByRole("columnheader", { name: "Change", exact: true })).toBeVisible();
 
   await expect(steps.nth(3)).toContainText("N+1 removed with select_related() and prefetch_related()");
 
