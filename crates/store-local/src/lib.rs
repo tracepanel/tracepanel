@@ -12,6 +12,7 @@ use tracepanel_protocol::{Received, Span, Trace};
 pub mod search;
 use search::{Compiler, SearchError, Term};
 
+mod agent;
 mod aws;
 mod groups;
 mod read;
@@ -33,12 +34,13 @@ use values::*;
 use workflow::*;
 use write::*;
 
+pub use agent::{AgentCall, AgentSession, MAX_SESSIONS, NOTE_CHARS};
 pub use read::{Page, ReadError, Reader};
 /// The store's errors (SQLite's).
 pub use rusqlite::Error;
 pub use scope::{
-    CALL_TRACES, CHAIN_LEVELS, CHAIN_TRACES, Chain, Member, Remote, SCOPE_LOGS, Scope, Selection,
-    Served, ServedCalls, call_summary, chain_issues, log_summary, no_remote,
+    CALL_TRACES, CHAIN_LEVELS, CHAIN_TRACES, Chain, Member, Neighbours, Remote, SCOPE_LOGS, Scope,
+    Selection, Served, ServedCalls, call_summary, chain_issues, log_summary, no_remote,
 };
 pub use stats::{SLOW_ACTION_US, SLOW_REQUEST_US, SLOW_VIEW_US, slow_from, slow_rule, stats};
 pub use tracepanel_analysis::calls::{call_key, query_fingerprint};
@@ -486,6 +488,7 @@ mod tests {
             .unwrap();
         let mut cleared: Vec<String> = write::PER_TRACE
             .iter()
+            .chain(&write::AGENT_PER_TRACE)
             .map(|table| (*table).to_owned())
             .collect();
         cleared.sort();
@@ -640,6 +643,73 @@ mod tests {
         assert_eq!(ids(&with_values["traces"]), ["BILLING", "LEDGER", "SHOP"]);
 
         assert_eq!(reader.snapshot("NONE", false, &no_remote).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_chain_cut_by_the_calls_limit_counts_what_it_left_out() {
+        let dir = std::env::temp_dir().join(format!("tracepanel-store-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = path_in(&dir);
+        let mut store = Store::open(&path).unwrap();
+        // BFF calls another project's app 60 times (an N+1 across apps): no trace here answers.
+        let mut bff: Value =
+            serde_json::from_str(&w3c_trace("BFF", "bff", 0, None, Some("00f067aa0ba90000")).doc)
+                .unwrap();
+        let call = bff["spans"][0].clone();
+        bff["spans"] = (0..60)
+            .map(|at| {
+                let mut span = call.clone();
+                span["id"] = format!("BFF-call-{at}").into();
+                span["attrs"]["w3c.span_id"] = format!("00f067aa0ba9{at:04}").into();
+                span
+            })
+            .collect();
+        store
+            .write(&[Received {
+                trace: serde_json::from_value(bff.clone()).unwrap(),
+                doc: bff.to_string(),
+            }])
+            .unwrap();
+        let reader = Reader::new(&path);
+        // The other project's agent answers each call it is asked about.
+        let remote = |owner: &str| -> ServedCalls {
+            Ok(reader
+                .unanswered_calls(owner)?
+                .into_iter()
+                .map(|(_, _, span)| {
+                    let id = format!("API-{span}");
+                    Served {
+                        via: span,
+                        doc: serde_json::from_str(&w3c_trace(&id, "api", 2, None, None).doc)
+                            .unwrap(),
+                        project: "api".to_owned(),
+                        row: serde_json::json!({"trace": {"id": id}}),
+                    }
+                })
+                .collect())
+        };
+
+        let chain = reader.chain("BFF", true, &remote).unwrap().unwrap();
+        let alone = reader.chain("BFF", true, &no_remote).unwrap().unwrap();
+
+        assert_eq!(
+            (
+                reader.unanswered_calls("BFF").unwrap().len(),
+                reader.unanswered_total("BFF").unwrap()
+            ),
+            (CALL_TRACES, 60)
+        );
+        assert_eq!(
+            (chain.members.len(), chain.left_out, chain.capped),
+            (1 + CALL_TRACES, 60 - CALL_TRACES, true)
+        );
+        assert_eq!(chain.members[1].id(), "API-BFF-call-0");
+        // No other agent asked: nothing was cut, the calls aren't followed.
+        assert_eq!(
+            (alone.members.len(), alone.left_out, alone.capped),
+            (1, 0, false)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

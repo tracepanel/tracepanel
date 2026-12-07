@@ -4,8 +4,10 @@
 //! (`--otlp`, else `TRACEPANEL_OTLP`, else 127.0.0.1:4318, where they send them unless told otherwise). Its addresses
 //! go to `<dir>/agent.addr` and `<dir>/console.addr`, where the SDKs look for them, and `<dir>/otlp.addr` while it
 //! takes OTLP. One agent serves a store: it holds `<dir>/agent.lock` while it
-//! runs, and another started on the same store exits at once with status 3 (`ALREADY_RUNS`). With `TRACEPANEL_API_KEY` set, it also sends the traces it keeps
-//! to Tracepanel Cloud (`tracepanel-sender`).
+//! runs, and another started on the same store exits at once with status 3 (`ALREADY_RUNS`). Where other machines
+//! reach one of its addresses (`0.0.0.0`, for an app in a container), they need the store's token: `<dir>/agent.token`,
+//! or `TRACEPANEL_AGENT_TOKEN` (`tracepanel_protocol::access`). With `TRACEPANEL_API_KEY` set, it also sends the
+//! traces it keeps to Tracepanel Cloud (`tracepanel-sender`).
 
 #[cfg(all(target_arch = "arm", target_env = "musl"))]
 mod arm_eabi;
@@ -21,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::time::Duration;
-use tracepanel_protocol::{Activity, Batch, Listener, Received, Sink};
+use tracepanel_protocol::{Activity, Batch, Listener, Received, Sink, access};
 use tracepanel_sender::Sender;
 use tracepanel_server::neighbors::{OtlpHolder, Registration};
 use tracepanel_store_local::{self as store_local, Store};
@@ -35,14 +37,17 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 const USAGE: &str = "usage: tracepanel-agent [--dir DIR] [--listen unix|tcp:HOST:PORT] [--serve HOST:PORT] \
                      [--otlp HOST:PORT|off] [--idle-exit SECONDS] [--record DIR] [--llm-prices FILE]
        tracepanel-agent mcp [--dir DIR] [--values] [--app-url URL] [--apps]
-       tracepanel-agent mcp install [--client NAMES] [--command CMD] [--force] [--no-instructions] [--dir DIR] [--values]
-                                    [--apps]
+       tracepanel-agent mcp install [--client NAMES] [--command CMD | --http] [--force] [--no-instructions] [--dir DIR]
+                                    [--values] [--apps]
        tracepanel-agent mcp uninstall [--client NAMES] [--no-instructions]
        tracepanel-agent check [--dir DIR] [--query QUERY | --trace ID] [--budgets] [--format text|github]
        tracepanel-agent licenses
   --dir        the project's store directory (default .tracepanel)
   --listen     where SDKs connect: a unix socket (default; not on Windows) or TCP, e.g. tcp:127.0.0.1:0
-  --serve      also serve the console (UI and API), e.g. 127.0.0.1:8765 (port 0: any free one)
+  --serve      also serve the console (UI and API), e.g. 127.0.0.1:8765 (port 0: any free one), and the MCP
+               server over HTTP at /mcp. Other machines (an app in a container) reach an address such as
+               0.0.0.0:PORT only with the token in DIR/agent.token, made then, or $TRACEPANEL_AGENT_TOKEN: SDKs
+               read that variable; /mcp takes them only when $TRACEPANEL_MCP_REMOTE=1 too
   --otlp       take OpenTelemetry exporters' spans over OTLP/HTTP here, or off (default $TRACEPANEL_OTLP, else
                127.0.0.1:4318). One agent per machine gets a port: give each project's its own, as
                TRACEPANEL_OTLP=127.0.0.1:4319 in that project's environment
@@ -67,6 +72,9 @@ const USAGE: &str = "usage: tracepanel-agent [--dir DIR] [--listen unix|tcp:HOST
                it (default: the project's SDK's, found from here up: uv run tracepanel mcp, npx
                @tracepanel/js mcp, go run github.com/tracepanel/tracepanel-go/cmd/tracepanel mcp and the like;
                else tracepanel-agent mcp, or this agent's full path when tracepanel-agent isn't on PATH)
+  --http       the configs call the console's /mcp URL (from DIR/console.addr, with --values and --apps as
+               ?values=1&apps=1) instead of running a command: for a devcontainer or another machine. Its
+               port must not change: start the console on a fixed one (--serve 127.0.0.1:8765)
   --force      replace a tracepanel server that runs something else
   --no-instructions  leave AGENTS.md and CLAUDE.md alone
   mcp uninstall      remove what mcp install added (default: from every client's config)
@@ -354,6 +362,7 @@ fn parse_install(before: &[String], args: &[String]) -> Result<install::Options,
         dir: None,
         values: false,
         apps: false,
+        http: false,
     };
     let mut args = before.iter().chain(&args[1..]);
     while let Some(arg) = args.next() {
@@ -368,6 +377,7 @@ fn parse_install(before: &[String], args: &[String]) -> Result<install::Options,
             "--dir" if !uninstall => options.dir = Some(PathBuf::from(value("a directory")?)),
             "--values" if !uninstall => options.values = true,
             "--apps" if !uninstall => options.apps = true,
+            "--http" if !uninstall => options.http = true,
             _ => {
                 return Err(format!(
                     "mcp {} doesn't take {arg}",
@@ -375,6 +385,9 @@ fn parse_install(before: &[String], args: &[String]) -> Result<install::Options,
                 ));
             }
         }
+    }
+    if options.http && options.command.is_some() {
+        return Err("mcp install takes --http or --command, not both".into());
     }
     Ok(options)
 }
@@ -435,9 +448,13 @@ async fn main() -> ExitCode {
             apps,
         }) => {
             // stdout is the protocol's: nothing else is printed there.
+            // The other projects' agents on this machine, asked as the console asks them, whether or not an agent
+            // serves this store.
+            let neighbours = tracepanel_server::neighbors::Asking::except_store(&dir);
             let mut server = tracepanel_mcp::Server::new(dir, values)
                 .with_app_url(app_url)
-                .with_snapshot_file(tracepanel_server::snapshot_file);
+                .with_snapshot_file(tracepanel_server::snapshot_file)
+                .with_neighbours(std::sync::Arc::new(neighbours));
             if apps || apps_from_env(std::env::var(APPS_ENV).ok().as_deref()) {
                 server = server.with_apps(
                     tracepanel_server::snapshot_data,
@@ -501,7 +518,32 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open(&store_path)?;
     let listener = bind(&dir, listen.as_deref()).await?;
     let address = listener.address()?;
-    let activity = Activity::default();
+    let otlp_wanted = otlp_address(otlp.as_deref(), std::env::var(OTLP_ENV).ok().as_deref());
+    let mut activity = Activity::default();
+    // Listening where other machines reach it (an app in a container): they need the token.
+    // `TRACEPANEL_MCP_REMOTE=1` with a console: `/mcp` takes other machines' calls with the token, wherever it listens.
+    let mcp_reached = (serve.is_some() && mcp_remote()).then(|| "/mcp".to_owned());
+    let token_line = match others_reach(listen.as_deref(), serve.as_deref(), otlp_wanted.as_deref())
+        .map(str::to_owned)
+        .or(mcp_reached)
+    {
+        Some(address) => {
+            let env = std::env::var(access::TOKEN_ENV).ok();
+            let (token, source) = access::token(&dir, env.as_deref())?;
+            activity.access = access::Access::with_token(&token);
+            Some(match source {
+                access::Source::Env => format!(
+                    "from {} (other machines reach {address}: they send it)",
+                    access::TOKEN_ENV
+                ),
+                access::Source::File(file) => format!(
+                    "{} (other machines reach {address}: they send it)",
+                    file.display()
+                ),
+            })
+        }
+        None => None,
+    };
     activity.touch();
 
     let (queue, frames) = sync_channel::<Message>(QUEUE);
@@ -527,7 +569,6 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let sender = queue.clone();
     let sink: Sink = Arc::new(move |batch: Batch| enqueue(&sender, batch));
 
-    let otlp_wanted = otlp_address(otlp.as_deref(), std::env::var(OTLP_ENV).ok().as_deref());
     // The agent says whose it is on its OTLP port: another project's agent that wants the same one names it.
     let project = tracepanel_server::neighbors::project(&dir.to_string_lossy());
     let OtlpStart {
@@ -543,13 +584,13 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         let sink = sink.clone();
         async move { tracepanel_protocol::serve(listener, sink, activity).await }
     });
-    let (console, registration) = match serve {
+    let (console, registration, mcp) = match serve {
         Some(addr) => {
             let started = start_console(&addr, &dir, &store_path, &console_file, &activity, &sink);
-            let (url, task, registration) = started.await?;
-            (Some((url, task)), registration)
+            let (url, task, registration, mcp) = started.await?;
+            (Some((url, task)), registration, Some(mcp))
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     std::fs::write(&addr_file, format!("{address}\n"))?;
     println!("tracepanel-agent {}", env!("CARGO_PKG_VERSION"));
@@ -558,11 +599,17 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     if let Some((url, _)) = &console {
         println!("  console  {url}");
     }
+    if let Some(mcp) = &mcp {
+        println!("  mcp      {mcp}");
+    }
     if let Some(url) = &otlp_url {
         println!("  otlp     {url}");
     }
     if let Some(cloud) = &cloud_line {
         println!("  cloud    {cloud}");
+    }
+    if let Some(token) = &token_line {
+        println!("  token    {token}");
     }
     match idle_exit {
         Some(seconds) => println!("Ctrl-C stops it; it exits after {seconds} s unused"),
@@ -713,8 +760,24 @@ async fn say_otlp_missed(missed: tracepanel_server::Otlp, own: String) {
     eprintln!("tracepanel-agent: {}", otlp_missed_line(&missed, &holder));
 }
 
-/// Serves the console on `addr`, and writes where to find it: its URL, its task, and this agent's entry among its
-/// neighbours, removed as it goes.
+/// The first of the agent's addresses other machines reach (`--listen tcp:`, `--serve`, OTLP), if any.
+fn others_reach<'a>(
+    listen: Option<&'a str>,
+    serve: Option<&'a str>,
+    otlp: Option<&'a str>,
+) -> Option<&'a str> {
+    [
+        listen.and_then(|listen| listen.strip_prefix("tcp:")),
+        serve,
+        otlp,
+    ]
+    .into_iter()
+    .flatten()
+    .find(|address| access::reaches_others(address))
+}
+
+/// Serves the console on `addr`, with the MCP server at `/mcp`, and writes where to find it: its URL, its task, this
+/// agent's entry among its neighbours (removed as it goes) and the MCP server's line for the output.
 async fn start_console(
     addr: &str,
     dir: &Path,
@@ -722,7 +785,7 @@ async fn start_console(
     console_file: &Path,
     activity: &Activity,
     sink: &Sink,
-) -> std::io::Result<(String, ConsoleTask, Option<Registration>)> {
+) -> std::io::Result<(String, ConsoleTask, Option<Registration>, String)> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let reader = store_local::Reader::new(store_path);
     let url = format!("http://{}/", listener.local_addr()?);
@@ -733,13 +796,54 @@ async fn start_console(
     let token = tracepanel_server::neighbors::token();
     tracepanel_server::identify(token.clone(), url.clone());
     let registration = tracepanel_server::neighbors::register(dir, &url, &token).ok();
+    // Other machines call `/mcp` with the agent's token (`agent.token`), as the console, when
+    // `TRACEPANEL_MCP_REMOTE=1` opens it to them.
+    let mcp_token = mcp_remote()
+        .then(|| activity.access.token().map(str::to_owned))
+        .flatten();
+    let mut mcp_line = format!("{url}mcp");
+    if mcp_token.is_some() {
+        mcp_line += " (other machines too, with the agent's token)";
+    }
+    let mcp = tracepanel_mcp::Server::new(dir.to_path_buf(), false)
+        .with_snapshot_file(tracepanel_server::snapshot_file)
+        .with_neighbours(std::sync::Arc::new(
+            tracepanel_server::neighbors::Asking::except_console(&url),
+        ))
+        .with_apps(
+            tracepanel_server::snapshot_data,
+            tracepanel_server::viewer_page,
+        );
+    let mcp = tracepanel_mcp::http::router(mcp, mcp_token);
     let task = tokio::spawn(serve_console(
         listener,
         reader,
         activity.clone(),
         sink.clone(),
+        mcp,
+        served_name(addr),
     ));
-    Ok((url, task, registration))
+    Ok((url, task, registration, mcp_line))
+}
+
+/// `TRACEPANEL_MCP_REMOTE=1`: other machines may call `/mcp` too, with the agent's token.
+fn mcp_remote() -> bool {
+    apps_from_env(
+        std::env::var(tracepanel_mcp::http::REMOTE_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The host name of `--serve HOST:PORT`, which browsers may then send as `Host` (an IP address or `localhost` they may
+/// send anyway).
+fn served_name(addr: &str) -> Vec<String> {
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
+    if host.is_empty() || host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok() {
+        Vec::new()
+    } else {
+        vec![host.to_owned()]
+    }
 }
 
 /// The listener SDKs connect to: `tcp:HOST:PORT`, else a unix socket where there are any, else TCP on a free port.
@@ -867,9 +971,13 @@ async fn serve_console(
     reader: store_local::Reader,
     activity: Activity,
     sink: tracepanel_protocol::Sink,
+    mcp: axum::Router,
+    names: Vec<String>,
 ) {
     // The console takes a page's browser traces too, on its own address (a dev server proxies it to the page).
-    if let Err(error) = tracepanel_server::serve_on(listener, reader, activity, Some(sink)).await {
+    let served =
+        tracepanel_server::serve_on(listener, reader, activity, Some(sink), Some(mcp), names);
+    if let Err(error) = served.await {
         eprintln!("tracepanel-agent: console stopped: {error}");
     }
 }
@@ -1014,6 +1122,18 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn the_name_given_to_serve() {
+        assert_eq!(
+            served_name("devbox.lan:7702"),
+            vec!["devbox.lan".to_owned()]
+        );
+        assert_eq!(served_name("localhost:0"), vec!["localhost".to_owned()]);
+        assert_eq!(served_name("127.0.0.1:0"), Vec::<String>::new());
+        assert_eq!(served_name("0.0.0.0:7702"), Vec::<String>::new());
+        assert_eq!(served_name("[::1]:7702"), Vec::<String>::new());
     }
 
     #[test]
@@ -1219,6 +1339,7 @@ mod tests {
                 dir: None,
                 values: false,
                 apps: false,
+                http: false,
             }))
         );
         // --dir before mcp, as tracepanel's CLI puts it, goes into the command.
@@ -1233,6 +1354,7 @@ mod tests {
                 dir: Some(PathBuf::from(".tp")),
                 values: true,
                 apps: false,
+                http: false,
             }))
         );
         assert_eq!(
@@ -1251,7 +1373,31 @@ mod tests {
                 dir: None,
                 values: false,
                 apps: false,
+                http: false,
             }))
+        );
+
+        assert_eq!(
+            parse(args("mcp install --http --values")),
+            Ok(Command::McpInstall(install::Options {
+                uninstall: false,
+                clients: None,
+                command: None,
+                force: false,
+                instructions: true,
+                dir: None,
+                values: true,
+                apps: false,
+                http: true,
+            }))
+        );
+        assert_eq!(
+            parse(args("mcp install --http --command x")),
+            Err("mcp install takes --http or --command, not both".into())
+        );
+        assert_eq!(
+            parse(args("mcp uninstall --http")),
+            Err("mcp uninstall doesn't take --http".into())
         );
 
         assert_eq!(

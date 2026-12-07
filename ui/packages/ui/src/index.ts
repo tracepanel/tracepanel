@@ -1,3 +1,4 @@
+export { AgentMark, AgentNote, AgentNotes } from "./AgentNotes";
 export { AppDetails, appSaidAnything } from "./AppDetails";
 export { CallMap, RowFilter, RowKinds } from "./CallMap";
 export { CallsList } from "./CallsList";

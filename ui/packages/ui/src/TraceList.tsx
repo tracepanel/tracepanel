@@ -1,5 +1,6 @@
 import { CircleXIcon, TriangleAlertIcon } from "lucide-react";
 import { type CSSProperties, type ReactNode, useEffect, useRef } from "react";
+import { AgentMark } from "./AgentNotes";
 import { Beside } from "./beside";
 import { indentOf } from "./CallCode";
 import { barPlace, OpText } from "./CallRowParts";
@@ -1049,6 +1050,7 @@ function RequestName({
       <TailPath path={path} params={route}>
         {trigger ? <HtmxTrigger trigger={trigger} target={target} /> : null}
       </TailPath>
+      {trace.agent ? <AgentMark /> : null}
     </>
   );
 }

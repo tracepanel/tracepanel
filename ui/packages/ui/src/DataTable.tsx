@@ -58,6 +58,7 @@ export function DataTable<T>({
   stickyHeader = true,
   density: asked = "default",
   boxed = true,
+  header = true,
   children,
 }: {
   table: string;
@@ -68,6 +69,8 @@ export function DataTable<T>({
   density?: Density | undefined;
   /** In a box of its own, as the console's pages list; off where the list fills a pane (a trace's tabs). */
   boxed?: boolean | undefined;
+  /** Its column titles; off for a few rows inside something that says what they are (a step of an agent's session). */
+  header?: boolean | undefined;
   children: (rows: DataRows<T>) => ReactNode;
 }) {
   // Beside the waterfall every table is dense: its rows a line, as the tree's are.
@@ -84,7 +87,18 @@ export function DataTable<T>({
     // Clipped, not hidden: a sticky header stays in view as the page scrolls.
     <div className={cn("overflow-clip", boxed && "rounded-lg border bg-card")}>
       <Table ref={ref} className="table-fixed text-base" stickyHeader={stickyHeader}>
-        <ColumnsHeader columns={arranged} widths={widths} />
+        {header ? (
+          <ColumnsHeader columns={arranged} widths={widths} />
+        ) : (
+          // The widths the titles would set: rows of tables like it line up with theirs.
+          <colgroup>
+            {shown.map((spec) => {
+              const width = widths.get(spec.id);
+              return <col key={spec.id} style={width === undefined ? undefined : { width: `${width}px` }} />;
+            })}
+            <col className="w-9" />
+          </colgroup>
+        )}
         <TableBody>{children(rows)}</TableBody>
       </Table>
     </div>

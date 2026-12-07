@@ -17,6 +17,7 @@ import {
   AppWindowIcon,
   ArrowLeftRightIcon,
   ArrowUpRightIcon,
+  BotIcon,
   BracesIcon,
   BugIcon,
   CableIcon,
@@ -72,6 +73,11 @@ export interface NavItem {
  * has ended yet, has: its Now).
  */
 const NAV_GROUPS: { title: string | null; items: NavItem[] }[] = [
+  {
+    // First, on its own: what the AI coding agent did, step by step, for the developer to see.
+    title: null,
+    items: [{ section: "agent", label: "Agent", icon: BotIcon }],
+  },
   {
     title: "Entry points",
     // In the order work comes in: the user's pages in the browser, the requests they make, what those start.
@@ -136,7 +142,7 @@ function SidebarNav({ rail, groupProps }: { rail: boolean; groupProps: Omit<NavG
         )}
       >
         {LISTED.map((group, index) => (
-          <NavGroup key={group.title} group={group} index={index} {...groupProps} />
+          <NavGroup key={group.title ?? "first"} group={group} index={index} {...groupProps} />
         ))}
       </div>
       <div className={cn("grid", edges(rail))}>
