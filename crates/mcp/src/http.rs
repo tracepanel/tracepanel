@@ -52,7 +52,7 @@ pub fn router(server: Server, token: Option<String>) -> Router {
             .disable_allowed_hosts()
             .disable_allowed_origins();
         StreamableHttpService::new(
-            move || Ok(Handler(server.clone())),
+            move || Ok(Handler::new(server.clone(), "http")),
             Arc::new(LocalSessionManager::default()),
             config,
         )

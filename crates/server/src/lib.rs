@@ -91,6 +91,9 @@ pub fn router(reader: Reader, activity: Activity) -> Router {
         .route("/api/jobs", get(jobs))
         .route("/api/rpc", get(rpcs))
         .route("/api/pages", get(pages))
+        .route("/api/agent/sessions", get(agent_sessions))
+        .route("/api/agent/sessions/{id}", get(agent_session))
+        .route("/api/agent/files/{*path}", get(agent_file))
         .route("/api/traces/summary", get(summary))
         .route("/api/traces/overview", get(overview))
         .route("/api/{*rest}", any(unknown))
@@ -791,6 +794,64 @@ async fn issue_detail(State(reader): State<Shared>, Query(query): Params) -> Res
 async fn services(State(reader): State<Shared>, Query(query): Params) -> Response {
     let q = q(&query);
     answer(read(&reader, move |reader| reader.list_services(&q)).await)
+}
+
+/// The AI coding agents' sessions (the MCP server's), the latest active first.
+async fn agent_sessions(State(reader): State<Shared>, Query(query): Params) -> Response {
+    let limit = limit(&query);
+    answer(
+        read(&reader, move |reader| {
+            Ok(json!({"sessions": reader.agent_sessions(limit)?}))
+        })
+        .await,
+    )
+}
+
+/// One session: its calls oldest first, and the traces they named that are still stored.
+async fn agent_session(State(reader): State<Shared>, Path(id): Path<String>) -> Response {
+    let fits = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    if !fits {
+        return not_found();
+    }
+    found(read(&reader, move |reader| Ok(reader.agent_session(&id)?)).await)
+}
+
+/// A file a session's `report` wrote under the store's `reports/` (its Markdown, the traces' snapshot files), and
+/// nothing else of the disk.
+async fn agent_file(State(reader): State<Shared>, Path(path): Path<String>) -> Response {
+    let Some(reports) = reader.dir().map(|dir| dir.join("reports")) else {
+        return not_found();
+    };
+    let parts: Vec<&str> = path.split('/').collect();
+    let plain = parts.len() == 3
+        && parts[0] == "reports"
+        && parts[1..].iter().all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        });
+    if !plain {
+        return not_found();
+    }
+    let file = reports.join(parts[1]).join(parts[2]);
+    match tokio::task::spawn_blocking(move || std::fs::read(file)).await {
+        Ok(Ok(body)) => {
+            // Markdown reads in the browser as text, not as a download.
+            let kind = if path.ends_with(".md") {
+                "text/plain; charset=utf-8".to_owned()
+            } else {
+                content_type(&path)
+            };
+            (StatusCode::OK, [(header::CONTENT_TYPE, kind)], body).into_response()
+        }
+        _ => not_found(),
+    }
 }
 
 /// DELETE, not POST: another site can't send one without a CORS preflight, and the console never allows one.

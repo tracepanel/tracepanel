@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { type ComponentProps, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { AgentNotes } from "./AgentNotes";
 import { AppDetails, appSaidAnything } from "./AppDetails";
 import { appWarnings, warningsTone } from "./AppWarnings";
 import { Beside } from "./beside";
@@ -1353,6 +1354,7 @@ export function TraceView({
     return (
       <WaterfallView
         at={{ trace, related, chain, active }}
+        notes={<AgentNotes notes={related?.notes} links={links} />}
         scopes={{ memory, held }}
         parts={{ rows: treePane, tabs: tabs.length > 1 ? tabsBar : null, panel, explore: exploreMenu }}
         hosts={{ details: beside.detailsHost, actions: beside.actionsHost }}
@@ -1367,6 +1369,7 @@ export function TraceView({
       <ViewScopes memory={memory} slice={held.initialSlice} onSlice={held.onSliceChange}>
         <article className="tp-trace" data-variant="strip" data-trace={trace.id}>
           <StripHeader lead={lead} tabs={tabsBar} explore={placed.explore} actions={placed.actions} />
+          <AgentNotes notes={related?.notes} links={links} />
           {panel}
         </article>
       </ViewScopes>
@@ -1377,6 +1380,7 @@ export function TraceView({
     <ViewScopes memory={memory} slice={held.initialSlice} onSlice={held.onSliceChange}>
       <article className="tp-trace" data-variant={variant} data-trace={trace.id}>
         <FullHeader trace={trace} placed={placed} />
+        <AgentNotes notes={related?.notes} links={links} />
         {tabsBar}
         {panel}
       </article>
@@ -1498,6 +1502,7 @@ function TracePanes({
  */
 function WaterfallView({
   at: { trace, related, chain, active },
+  notes,
   scopes: { memory, held },
   parts: { rows, tabs, panel, explore },
   hosts,
@@ -1506,6 +1511,8 @@ function WaterfallView({
 }: {
   /** The trace, its links and chain, and the tab open. */
   at: { trace: Trace; related: Related | undefined; chain: TraceScope; active: TabId };
+  /** What AI coding agents said of the trace, over its rows. */
+  notes: ReactNode;
   /** What the view remembers, and the part of the time picked. */
   scopes: {
     memory: ReturnType<typeof useViewMemory>;
@@ -1527,6 +1534,7 @@ function WaterfallView({
             traceId={trace.id}
             head={
               <>
+                {notes}
                 {title}
                 <RowStrip trace={strip} related={chain.scope ? undefined : related} onSelect={onSelect} />
               </>

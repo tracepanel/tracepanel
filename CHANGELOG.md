@@ -26,6 +26,9 @@
   `mcp install --http` writes the URL. `?values=1` and `?apps=1` go in it.
 - MCP: answers follow a chain of calls into other projects on this machine
   through their agents, as the console does, with their console links.
+- The console's Agent page: each MCP session's calls as a timeline, with
+  verdicts, traces, before and after, and reports. `annotate` and `report`
+  add notes to a trace. `by:agent` and `session:` find the agent's traces.
 
 ### Security
 
@@ -37,6 +40,8 @@
 
 ### Changed
 
+- The store's format is now version 25. The agent starts a new store file,
+  `traces.v25.sqlite3`, and doesn't read the old one, which you can delete.
 - Share gets its file from the agent, which makes it for `report` too. A
   snapshot with values shows the query plans it carries.
 - The agent is no longer published to Maven Central: the Java SDK downloads

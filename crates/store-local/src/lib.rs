@@ -12,6 +12,7 @@ use tracepanel_protocol::{Received, Span, Trace};
 pub mod search;
 use search::{Compiler, SearchError, Term};
 
+mod agent;
 mod aws;
 mod groups;
 mod read;
@@ -33,6 +34,7 @@ use values::*;
 use workflow::*;
 use write::*;
 
+pub use agent::{AgentCall, AgentSession, MAX_SESSIONS, NOTE_CHARS};
 pub use read::{Page, ReadError, Reader};
 /// The store's errors (SQLite's).
 pub use rusqlite::Error;
@@ -486,6 +488,7 @@ mod tests {
             .unwrap();
         let mut cleared: Vec<String> = write::PER_TRACE
             .iter()
+            .chain(&write::AGENT_PER_TRACE)
             .map(|table| (*table).to_owned())
             .collect();
         cleared.sort();

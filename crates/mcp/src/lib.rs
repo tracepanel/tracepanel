@@ -16,6 +16,7 @@ mod links;
 mod profile;
 mod report;
 mod request;
+mod session;
 mod shares;
 mod split;
 mod tools;
@@ -35,7 +36,7 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracepanel_store_local::{Chain, Neighbours, Reader, Remote, ServedCalls};
 
@@ -51,9 +52,10 @@ const INSTRUCTIONS: &str = "Tracepanel records what the app does on each request
     baseline_save keeps (save it before a change), else no errors and no new issues since the endpoint's previous \
     trace; check after each fix. Once a change is verified, call report with the traces before and after and show \
     its Markdown to the user (for the PR or the chat): what changed, where in the code, console links and snapshot \
-    files to attach. Answers end with a console link to what they name. Answers and snapshots leave out SQL \
-    parameters and variables' values unless the server was started with --values (over HTTP, its URL with \
-    ?values=1).";
+    files to attach. annotate leaves a short note on a trace for the user (what changed and why); the user sees \
+    each call of this session in the console's Agent page. Answers end with a console link to what they name. \
+    Answers and snapshots leave out SQL parameters and variables' values unless the server was started with \
+    --values (over HTTP, its URL with ?values=1).";
 
 pub struct Server {
     reader: Reader,
@@ -161,7 +163,9 @@ impl Server {
         input: impl AsyncRead + Send + Unpin + 'static,
         output: impl AsyncWrite + Send + Unpin + 'static,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let running = Handler(Arc::new(self)).serve((input, output)).await?;
+        let running = Handler::new(Arc::new(self), "stdio")
+            .serve((input, output))
+            .await?;
         running.waiting().await?;
         Ok(())
     }
@@ -178,8 +182,15 @@ impl Clone for Server {
     }
 }
 
-/// The server, shared with the threads its reads run on.
-struct Handler(Arc<Server>);
+/// The server, shared with the threads its reads run on; one per connection, with its session and its transport
+/// (`stdio`, `http`).
+struct Handler(Arc<Server>, Arc<session::Slot>, &'static str);
+
+impl Handler {
+    fn new(server: Arc<Server>, transport: &'static str) -> Self {
+        Self(server, Arc::default(), transport)
+    }
+}
 
 impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
@@ -223,14 +234,37 @@ impl ServerHandler for Handler {
         let name = request.name.to_string();
         let args = Value::Object(request.arguments.unwrap_or_default());
         let apps = self.apps(&context).is_some();
+        let client = context
+            .client_info()
+            .map(|info| (info.name, info.version))
+            .unwrap_or_default();
+        let stateless = context.peer.peer_info().is_none();
+        let (slot, transport) = (self.1.clone(), self.2);
         // SQLite reads (and wait_for_trace's waiting) block: off the async runtime.
         let answer = tokio::task::spawn_blocking(move || {
+            let started = (tracepanel_store_local::search::now_us(), Instant::now());
+            // The session's id first: annotate's note names it.
+            let session = server.store.exists().then(|| {
+                session::session_of(&server, &slot, client, transport, stateless, started.0)
+            });
             let answer = match (&server.apps, name.as_str()) {
                 (Some(on), apps::SNAPSHOT_TOOL) if apps => {
                     Some(apps::snapshot_part(&server, on, &args))
                 }
-                _ => tools::call(&server, &name, &args),
+                _ => tools::call(
+                    &server,
+                    &name,
+                    &args,
+                    session.as_ref().map(|s| s.id.as_str()),
+                ),
             };
+            // What the agent did, for the console: the viewer's own calls are no step of it.
+            if let (Some(session), Some(answer)) = (&session, &answer)
+                && name != apps::SNAPSHOT_TOOL
+            {
+                let took = started.1.elapsed().as_micros() as i64;
+                session::record(&server, session, &name, &args, answer, (started.0, took));
+            }
             let answer = match answer {
                 Some(Ok(answer)) if apps => Some(Ok(apps::shown(&name, &args, answer))),
                 answer => answer,

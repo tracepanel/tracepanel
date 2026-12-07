@@ -38,6 +38,8 @@ The loop:
    Markdown to the user: what changed at runtime, where in the code, console
    links, and snapshot files in `.tracepanel/reports/` to attach to the PR.
    Put it in the PR description when you open one.
+8. `annotate` a trace with a short note on what you changed and why: the
+   user sees it on the trace, and each call in the console's Agent page.
 
 Budgets go in `tracepanel.toml`, e.g. `[budgets.\"GET /api/*\"]` with
 `sql_max = 10` and `time_max_ms = 200`; CI runs `tracepanel-agent check`.
@@ -1293,7 +1295,7 @@ model = \"gpt-5-mini\"
     #[test]
     fn the_block_inserted_updated_and_removed() {
         let block = block();
-        assert_eq!(block.lines().count(), 31);
+        assert_eq!(block.lines().count(), 33);
 
         assert_eq!(
             block_install(None),
