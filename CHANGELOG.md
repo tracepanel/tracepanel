@@ -22,17 +22,20 @@
   `report` show the trace in chat apps that render them, such as Claude and
   ChatGPT. Other clients get the same text.
 
+### Security
+
+- Callers from other machines (an app in a container, the LAN) need the
+  store's token, `agent.token` or `TRACEPANEL_AGENT_TOKEN`, for the trace
+  intake, the console and OTLP. This machine needs none, as before.
+- The console refuses a `Host` another site may own (DNS rebinding) and
+  writes or EXPLAIN from other sites' pages, with a 403 that says why.
+
 ### Changed
 
 - Share gets its file from the agent, which makes it for `report` too. A
   snapshot with values shows the query plans it carries.
 - The agent is no longer published to Maven Central: the Java SDK downloads
   it from npm, as the other SDKs do. Versions already there stay.
-
-### Security
-
-- The console refuses a `Host` another site may own (DNS rebinding) and
-  writes or EXPLAIN from other sites' pages, with a 403 that says why.
 
 ## 0.17.0 (2026-11-20)
 

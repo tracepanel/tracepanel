@@ -3,6 +3,7 @@
 //! The console's API (`schema/openapi.yaml`), read from the store. EXPLAIN and switching users need the app's
 //! framework: the app serves them itself and forwards the rest here (Django's `/__tracepanel__/`).
 
+pub mod access;
 mod explain;
 mod explainable;
 mod fresh;
@@ -144,11 +145,18 @@ pub async fn serve_on(
     sink: Option<Sink>,
     names: Vec<String>,
 ) -> std::io::Result<()> {
+    let access = activity.access.clone();
     let app = match sink {
         Some(sink) => router(reader, activity).merge(ingest(sink)),
         None => router(reader, activity),
     };
-    axum::serve(listener, browsers_only(app, names)).await
+    // What browsers' pages may ask, then (outside it, first) other machines only with the token, the page's browser
+    // traces (`/api/ingest`) too. A caller the token let in skips the Host check: it names this machine as it
+    // reaches it.
+    let app = browsers_only(app, names);
+    let app = access::guarded(app, access, listener.local_addr()?.port());
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    axum::serve(listener, app).await
 }
 
 /// `router` refusing what DNS rebinding and other sites' pages send (`tracepanel_protocol::browsers`), with a 403
@@ -165,6 +173,9 @@ async fn check_browser(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    if request.extensions().get::<access::WithToken>().is_some() {
+        return next.run(request).await;
+    }
     let headers = request.headers();
     let text = |name: &str| {
         headers

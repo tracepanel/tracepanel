@@ -6,9 +6,10 @@
 //! agent finds the issues, with the SDK's thresholds. A frame that is an object is not traces: an app's answer to a
 //! request sent to it, task events (`{"tasks": [...]}`, see [`live`]), or what the app's checks found once they ran
 //! (`{"app": {...}}`). The hello may tell about the app itself (`app`: its settings, versions and checks, see
-//! [`about`]).
+//! [`about`]). A caller from another machine says the store's token in its hello (`token`, see [`access`]).
 
 pub mod about;
+pub mod access;
 pub mod browsers;
 pub mod live;
 pub mod local;
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 #[cfg(unix)]
 use std::path::Path;
 use std::sync::Arc;
@@ -28,7 +30,7 @@ use tokio::net::UnixListener;
 
 /// When the agent was last used, and by how many SDK connections now: an agent started on demand exits once idle.
 /// `apps` are the connected apps that do something for the console besides sending traces, `tasks` the tasks in
-/// flight their task events tell of, `about` what each app said about itself.
+/// flight their task events tell of, `about` what each app said about itself, `access` who may call from elsewhere.
 #[derive(Clone, Default)]
 pub struct Activity {
     last: Arc<std::sync::atomic::AtomicI64>,
@@ -36,6 +38,7 @@ pub struct Activity {
     pub apps: Apps,
     pub tasks: live::LiveTasks,
     pub about: about::About,
+    pub access: access::Access,
 }
 
 /// The apps connected now that can do something for the console (EXPLAIN a query on their database: `explain`),
@@ -273,6 +276,8 @@ pub type Sink = Arc<dyn Fn(Batch) + Send + Sync>;
 pub const PROTOCOL: u64 = 1;
 /// A frame larger than this is a broken peer, not a batch of traces.
 const MAX_FRAME: usize = 64 << 20;
+/// A hello line longer than this is a broken peer (or another machine's without the token, before it is checked).
+const MAX_HELLO: u64 = 16 << 20;
 
 pub type Attrs = Map<String, Value>;
 
@@ -460,6 +465,9 @@ struct Hello {
     /// send none.
     #[serde(default)]
     app: Option<Value>,
+    /// The store's token, from a caller on another machine (`access`): SDKs from before send none.
+    #[serde(default)]
+    token: Option<String>,
 }
 
 /// The limits issues are found with, as the SDK is configured (these defaults otherwise).
@@ -551,45 +559,69 @@ pub async fn serve(listener: Listener, sink: Sink, activity: Activity) -> std::i
             #[cfg(unix)]
             Listener::Unix(listener, _) => {
                 let (stream, _) = listener.accept().await?;
-                spawn(stream, sink.clone(), activity.clone());
+                spawn(stream, None, sink.clone(), activity.clone());
             }
             Listener::Tcp(listener) => {
-                let (stream, _) = listener.accept().await?;
+                let (stream, peer) = listener.accept().await?;
                 // Frames go one after another: no waiting to fill packets.
                 stream.set_nodelay(true)?;
-                spawn(stream, sink.clone(), activity.clone());
+                spawn(stream, Some(peer.ip()), sink.clone(), activity.clone());
             }
         }
     }
 }
 
-fn spawn<S>(stream: S, sink: Sink, activity: Activity)
+fn spawn<S>(stream: S, peer: Option<IpAddr>, sink: Sink, activity: Activity)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move { connection(stream, peer, sink, activity).await });
+}
+
+/// One SDK's connection from `peer` (none: the unix socket), until it goes. Its hello decides whether it may send:
+/// another machine's must bring the token (`Activity::access`).
+pub async fn connection<S>(stream: S, peer: Option<IpAddr>, sink: Sink, activity: Activity)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     activity.opened();
-    tokio::spawn(async move {
-        if let Err(error) = connection(stream, sink, &activity).await {
-            eprintln!("tracepanel-agent: connection closed: {error}");
-        }
-        activity.closed();
-    });
+    if let Err(error) = take(stream, peer, sink, &activity).await {
+        eprintln!("tracepanel-agent: connection closed: {error}");
+    }
+    activity.closed();
 }
 
-async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+async fn take<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
+    peer: Option<IpAddr>,
     sink: Sink,
     activity: &Activity,
 ) -> std::io::Result<()> {
     let (read, mut write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
     let mut line = String::new();
-    if reader.read_line(&mut line).await? == 0 {
+    if (&mut reader).take(MAX_HELLO).read_line(&mut line).await? == 0 {
         return Ok(());
     }
+    if !line.ends_with('\n') && line.len() as u64 >= MAX_HELLO {
+        return Err(std::io::Error::other(format!(
+            "hello over {MAX_HELLO} bytes"
+        )));
+    }
     let hello: Hello = serde_json::from_str(&line).map_err(std::io::Error::other)?;
-    let refusal = (hello.protocol != PROTOCOL)
-        .then(|| format!("protocol {} expected, got {}", PROTOCOL, hello.protocol));
+    let refusal = match activity.access.check(peer, hello.token.as_deref()) {
+        Err(refused) => {
+            if let Some(peer) = peer.filter(|peer| activity.access.first(*peer, refused)) {
+                eprintln!(
+                    "tracepanel-agent: refused traces from {peer}: {}",
+                    refused.reason()
+                );
+            }
+            Some(refused.reason().to_owned())
+        }
+        Ok(()) => (hello.protocol != PROTOCOL)
+            .then(|| format!("protocol {} expected, got {}", PROTOCOL, hello.protocol)),
+    };
     let answer = match &refusal {
         None => serde_json::json!({"ok": true}),
         Some(error) => serde_json::json!({"ok": false, "error": error}),
