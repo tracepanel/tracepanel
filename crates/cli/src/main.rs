@@ -38,7 +38,7 @@ const USAGE: &str = "usage: tracepanel-agent [--dir DIR] [--listen unix|tcp:HOST
                      [--otlp HOST:PORT|off] [--idle-exit SECONDS] [--record DIR] [--llm-prices FILE]
        tracepanel-agent mcp [--dir DIR] [--values] [--app-url URL] [--apps]
        tracepanel-agent mcp install [--client NAMES] [--command CMD | --http] [--force] [--no-instructions] [--dir DIR]
-                                    [--values] [--apps]
+                                    [--values] [--apps] [--invoked-as CMD]
        tracepanel-agent mcp uninstall [--client NAMES] [--no-instructions]
        tracepanel-agent check [--dir DIR] [--query QUERY | --trace ID] [--budgets] [--format text|github]
        tracepanel-agent licenses
@@ -77,6 +77,8 @@ const USAGE: &str = "usage: tracepanel-agent [--dir DIR] [--listen unix|tcp:HOST
                port must not change: start the console on a fixed one (--serve 127.0.0.1:8765)
   --force      replace a tracepanel server that runs something else
   --no-instructions  leave AGENTS.md and CLAUDE.md alone
+  --invoked-as how install was run, for the hints it prints, e.g. \"npx @tracepanel/js mcp install\" (an SDK's
+               CLI passes its own; default: tracepanel-agent mcp install)
   mcp uninstall      remove what mcp install added (default: from every client's config)
 
   check        PASS or FAIL for the traces, a line per rule: the budgets ([budgets] in tracepanel.toml),
@@ -362,6 +364,7 @@ fn parse_install(before: &[String], args: &[String]) -> Result<install::Options,
         dir: None,
         values: false,
         apps: false,
+        invoked_as: None,
         http: false,
     };
     let mut args = before.iter().chain(&args[1..]);
@@ -377,6 +380,7 @@ fn parse_install(before: &[String], args: &[String]) -> Result<install::Options,
             "--dir" if !uninstall => options.dir = Some(PathBuf::from(value("a directory")?)),
             "--values" if !uninstall => options.values = true,
             "--apps" if !uninstall => options.apps = true,
+            "--invoked-as" if !uninstall => options.invoked_as = Some(value("a command")?.clone()),
             "--http" if !uninstall => options.http = true,
             _ => {
                 return Err(format!(
@@ -1339,6 +1343,7 @@ mod tests {
                 dir: None,
                 values: false,
                 apps: false,
+                invoked_as: None,
                 http: false,
             }))
         );
@@ -1354,6 +1359,25 @@ mod tests {
                 dir: Some(PathBuf::from(".tp")),
                 values: true,
                 apps: false,
+                invoked_as: None,
+                http: false,
+            }))
+        );
+        // An SDK's CLI says how it was run, for the hints install prints.
+        let mut line = args("mcp install --invoked-as");
+        line.push("npx @tracepanel/js mcp install".into());
+        assert_eq!(
+            parse(line),
+            Ok(Command::McpInstall(install::Options {
+                uninstall: false,
+                clients: None,
+                command: None,
+                force: false,
+                instructions: true,
+                dir: None,
+                values: false,
+                apps: false,
+                invoked_as: Some("npx @tracepanel/js mcp install".into()),
                 http: false,
             }))
         );
@@ -1373,6 +1397,7 @@ mod tests {
                 dir: None,
                 values: false,
                 apps: false,
+                invoked_as: None,
                 http: false,
             }))
         );
@@ -1388,6 +1413,7 @@ mod tests {
                 dir: None,
                 values: true,
                 apps: false,
+                invoked_as: None,
                 http: true,
             }))
         );

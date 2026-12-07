@@ -138,6 +138,8 @@ pub struct Options {
     pub dir: Option<PathBuf>,
     pub values: bool,
     pub apps: bool,
+    /// `--invoked-as`: how install was run, for the hints it prints (an SDK's CLI passes its own command).
+    pub invoked_as: Option<String>,
     /// `--http`: the configs name the console's `/mcp` URL instead of a command.
     pub http: bool,
 }
@@ -788,14 +790,29 @@ pub fn run(options: &Options, root: &Path, exe: &Path, out: &mut impl Write) -> 
     if options.uninstall {
         return uninstall(options, root, out);
     }
+    let programs = project::Programs::from_env();
+    let invoked = options.invoked_as.clone().unwrap_or_else(|| {
+        let agent = if programs.which("tracepanel-agent").is_some() {
+            "tracepanel-agent".to_owned()
+        } else {
+            quote(&exe.display().to_string())
+        };
+        format!("{agent} mcp install")
+    });
     if !options.http {
-        let (server, why, also) = server(options, root, exe, &project::Programs::from_env());
-        return install(options, root, &(server.into(), why, also), out);
+        let (server, why, also) = server(options, root, exe, &programs);
+        return install(options, root, &(server.into(), why, also), &invoked, out);
     }
     match http_url(options, root) {
         Ok(url) => {
             let entry = Entry::Http { url, typed: true };
-            install(options, root, &(entry, HTTP_WHY.into(), Vec::new()), out)
+            install(
+                options,
+                root,
+                &(entry, HTTP_WHY.into(), Vec::new()),
+                &invoked,
+                out,
+            )
         }
         Err(error) => {
             let _ = writeln!(out, "{error}");
@@ -810,10 +827,12 @@ const HTTP_WHY: &str = "the console's /mcp, this machine only. Its port is the c
     console a fixed port (`tracepanel-agent --serve 127.0.0.1:8765`) or keep stdio, the default; HTTP is for \
     clients that reach the agent only over the network (a devcontainer, another machine)";
 
+/// `invoked`: the command that runs install again, for the hint on the other clients.
 fn install(
     options: &Options,
     root: &Path,
     (server, why, also): &(Entry, String, Vec<String>),
+    invoked: &str,
     out: &mut impl Write,
 ) -> bool {
     match server {
@@ -835,7 +854,7 @@ fn install(
                 let _ = writeln!(
                     out,
                     "No coding agent's files here: setting up Claude Code. For others: \
-                     tracepanel-agent mcp install --client cursor, vscode, codex or all"
+                     {invoked} --client cursor, vscode, codex or all"
                 );
                 vec![Client::Claude]
             } else {
@@ -1389,6 +1408,7 @@ model = \"gpt-5-mini\"
             dir: Some(".tp".into()),
             values: true,
             apps: true,
+            invoked_as: None,
             http: false,
         };
         assert_eq!(
@@ -1579,6 +1599,7 @@ model = \"gpt-5-mini\"
             dir: None,
             values: false,
             apps: false,
+            invoked_as: None,
             http: true,
         };
         assert_eq!(
