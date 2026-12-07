@@ -145,3 +145,21 @@ test("a tap on the pill opens the panel across the screen's bottom; its close bu
 
   await expect(frame).toBeHidden();
 });
+
+test("the panel's request row on a phone keeps its path whole: the status is its dot, the marks go first", async ({
+  page,
+}) => {
+  const orders = { status: 200, trace: await traceId("GET /account/orders/"), queries: 3, totalMs: 5 };
+  await openApp(page, { orders });
+  await page.getByRole("button", { name: "Load orders" }).tap();
+  await pill(page).tap();
+
+  const root = panel(page).locator(".panel-wf .tp-map-row[data-root]").first();
+  await expect(root).toContainText("GET /account/orders/");
+  const path = root.locator(".tp-map-name > .tp-map-text");
+  const cut = await path.evaluate((text) => text.scrollWidth > Math.ceil(text.getBoundingClientRect().width));
+
+  expect(cut).toBe(false);
+  // Read out still, though only its dot shows.
+  await expect(root.locator(".tp-status")).toHaveText("200");
+});

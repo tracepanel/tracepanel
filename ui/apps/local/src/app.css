@@ -2491,3 +2491,33 @@ body {
     width: auto;
   }
 }
+
+/* A request's or a call's row on a phone, the console's tree and the panel's alike: its path has the room. Its status
+   is its dot (the code still read out); the marks after it (the root's findings and queries too) go whole, the last
+   first, before the path is cut. The other rows keep their marks, their names cut first. */
+.tp-map-row > .tp-map-name > .tp-map-lead,
+.tp-map-row[data-root] > .tp-map-name > .tp-map-text {
+  @variant phone {
+    flex-shrink: 1;
+  }
+}
+/* :is() for the panel's own rule's weight (its marks never give way beside the bars). */
+:is(.panel-wf, :root) .tp-map-row[data-root] > .tp-map-name > .tp-map-chips,
+:is(.panel-wf, :root) .tp-map-row > .tp-map-name:has(> .tp-map-lead) > .tp-map-chips {
+  @variant phone {
+    flex: 0 100000 auto;
+  }
+}
+.tp-map-row[data-root] > .tp-map-name > .tp-map-chips .tp-record-marks {
+  @variant phone {
+    display: contents;
+  }
+}
+.tp-map-row:not(.tp-record) .tp-status {
+  @variant phone {
+    gap: 0;
+    padding: 0.25rem;
+    background: none;
+    font-size: 0;
+  }
+}
