@@ -1285,23 +1285,27 @@ async fn another_machine_exports_only_with_the_token() {
         export_from("172.17.0.5:5000", token, None).await,
         (
             StatusCode::UNAUTHORIZED,
-            "this agent takes calls from other machines only with its token: set TRACEPANEL_AGENT_TOKEN in the app's \
-             environment to the token in agent.token in the agent's store directory (OTLP: send it as \
-             Authorization: Bearer <token>, OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>)"
+            "This agent takes OTLP from other machines only with its token, the one in agent.token in its store \
+             directory: send it as Authorization: Bearer <token>, \
+             OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>."
                 .to_owned()
         )
     );
     assert_eq!(
-        export_from("172.17.0.5:5000", token, Some("Bearer nope"))
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
+        export_from("172.17.0.5:5000", token, Some("Bearer nope")).await,
+        (
+            StatusCode::UNAUTHORIZED,
+            "The token sent is not this agent's: it takes the one in agent.token in its store directory (send it \
+             as Authorization: Bearer <token>, OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>)."
+                .to_owned()
+        )
     );
     assert_eq!(
-        export_from("172.17.0.5:5000", None, Some("Bearer the-token"))
-            .await
-            .0,
-        StatusCode::FORBIDDEN
+        export_from("172.17.0.5:5000", None, Some("Bearer the-token")).await,
+        (
+            StatusCode::FORBIDDEN,
+            "This agent takes OTLP from this machine only.".to_owned()
+        )
     );
 
     // This machine, as before.

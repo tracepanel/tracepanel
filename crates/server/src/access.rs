@@ -81,19 +81,33 @@ fn link(name: &str, token: &str, path: &str, rest: &str) -> Option<Response> {
 }
 
 /// What a refused caller gets: a 401 that asks for the token (a 403 where the agent takes none), JSON for the API.
+/// The console's pages and API are told how a browser or `curl` sends the token, `/mcp` how an MCP client does.
 fn refusal(path: &str, refused: Refusal) -> Response {
+    let (what, how) = if path == "/mcp" || path.starts_with("/mcp/") {
+        ("MCP server", "send Authorization: Bearer <token>")
+    } else {
+        (
+            "console",
+            "open this address once with ?token=<token>, or send Authorization: Bearer <token>",
+        )
+    };
     let (status, text) = match refused {
         Refusal::LocalOnly => (
             StatusCode::FORBIDDEN,
-            "This Tracepanel console answers this machine only.".to_owned(),
+            format!("This Tracepanel {what} answers this machine only."),
         ),
-        Refusal::NoToken | Refusal::WrongToken => (
+        Refusal::NoToken => (
             StatusCode::UNAUTHORIZED,
             format!(
-                "This Tracepanel console answers other machines only with the agent's token, the one in \
-                 agent.token in its store directory: open this address once with ?token=<token>, or send \
-                 Authorization: Bearer <token>. ({})",
-                refused.reason()
+                "This Tracepanel {what} answers other machines only with the agent's token, the one in \
+                 agent.token in its store directory: {how}."
+            ),
+        ),
+        Refusal::WrongToken => (
+            StatusCode::UNAUTHORIZED,
+            format!(
+                "The token sent is not this agent's: this Tracepanel {what} takes the one in agent.token in its \
+                 store directory ({how})."
             ),
         ),
     };

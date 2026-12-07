@@ -73,11 +73,7 @@ async fn another_machine_without_the_token_is_refused() {
         (
             StatusCode::UNAUTHORIZED,
             vec![Some("Bearer".into())],
-            json!({"error": format!(
-                "{ASKS} (this agent takes calls from other machines only with its token: set \
-                 TRACEPANEL_AGENT_TOKEN in the app's environment to the token in agent.token in the agent's store \
-                 directory)"
-            )}),
+            json!({"error": ASKS}),
         )
     );
 
@@ -87,17 +83,28 @@ async fn another_machine_without_the_token_is_refused() {
         (
             StatusCode::UNAUTHORIZED,
             vec![],
-            json!({"error": format!(
-                "{ASKS} (the token (TRACEPANEL_AGENT_TOKEN) is not this agent's: use the one in agent.token in the \
-                 agent's store directory)"
-            )}),
+            json!({"error": "The token sent is not this agent's: this Tracepanel console takes the one in \
+                              agent.token in its store directory (open this address once with ?token=<token>, or \
+                              send Authorization: Bearer <token>)."}),
         )
     );
 
     // The page itself and the browser's traces too.
     let (status, _, body) = get(&console, "/", &[], &[]).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert!(body.as_str().unwrap().starts_with(ASKS), "{body}");
+    assert_eq!(body, ASKS);
+    // The MCP server at /mcp: told as an MCP client sends the token, not a browser.
+    assert_eq!(
+        get(&console, "/mcp", &[], &[header::WWW_AUTHENTICATE]).await,
+        (
+            StatusCode::UNAUTHORIZED,
+            vec![Some("Bearer".into())],
+            json!(
+                "This Tracepanel MCP server answers other machines only with the agent's token, the one in \
+                   agent.token in its store directory: send Authorization: Bearer <token>."
+            ),
+        )
+    );
     let ingest = console
         .clone()
         .oneshot(

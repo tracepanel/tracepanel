@@ -212,11 +212,22 @@ async fn check(
             } else {
                 StatusCode::UNAUTHORIZED
             };
-            let text = format!(
-                "{} (OTLP: send it as Authorization: Bearer <token>, \
-                 OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>)",
-                refused.reason()
-            );
+            // An exporter's own words: TRACEPANEL_AGENT_TOKEN is the SDKs', an exporter sends a header.
+            let how = "send it as Authorization: Bearer <token>, \
+                       OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>";
+            let text = match refused {
+                tracepanel_protocol::access::Refusal::LocalOnly => {
+                    "This agent takes OTLP from this machine only.".to_owned()
+                }
+                tracepanel_protocol::access::Refusal::NoToken => format!(
+                    "This agent takes OTLP from other machines only with its token, the one in agent.token in its \
+                     store directory: {how}."
+                ),
+                tracepanel_protocol::access::Refusal::WrongToken => format!(
+                    "The token sent is not this agent's: it takes the one in agent.token in its store directory \
+                     ({how})."
+                ),
+            };
             let mut response = (status, text).into_response();
             if status == StatusCode::UNAUTHORIZED {
                 response.headers_mut().insert(
