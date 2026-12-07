@@ -7,7 +7,7 @@ use super::*;
 pub const SCHEMA: &str = include_str!("../../../schema/store.sql");
 pub(crate) const FTS_SCHEMA: &str =
     "CREATE VIRTUAL TABLE IF NOT EXISTS logs_fts USING fts5(message, logger)";
-pub(crate) const TABLES: [&str; 16] = [
+pub(crate) const TABLES: [&str; 20] = [
     "meta",
     "traces",
     "issues",
@@ -24,6 +24,10 @@ pub(crate) const TABLES: [&str; 16] = [
     "task_workflow",
     "w3c",
     "aws_calls",
+    "agent_sessions",
+    "agent_calls",
+    "agent_traces",
+    "notes",
 ];
 pub(crate) const LEVELS: [(&str, i64); 5] = [
     ("debug", 10),
@@ -222,6 +226,13 @@ pub(crate) fn prune(db: &Connection, fts: bool, max_traces: i64) -> rusqlite::Re
         "DELETE FROM links WHERE linked_trace IN (SELECT id FROM pruned)",
         [],
     )?;
+    // What agents said of the traces gone, and that they named them: a session's calls keep their ids.
+    for table in AGENT_PER_TRACE {
+        db.execute(
+            &format!("DELETE FROM {table} WHERE trace_id IN (SELECT id FROM pruned)"),
+            [],
+        )?;
+    }
     relink_issues(db)
 }
 
@@ -276,6 +287,9 @@ fn write_aws_call(
 
 /// The tables with rows per trace: a trace's statements, calls, logs, issues, peers and links. A new table with a
 /// trace_id column goes here too, or its rows outlive their traces (a test reads the schema for them).
+/// The rows of a trace the MCP server writes (agent.rs): rotation removes them with it, but not a trace sent again,
+/// which keeps its notes.
+pub(crate) const AGENT_PER_TRACE: [&str; 2] = ["notes", "agent_traces"];
 pub(crate) const PER_TRACE: [&str; 12] = [
     "logs",
     "calls",

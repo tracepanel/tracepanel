@@ -12,6 +12,7 @@ export type CallsSection = `calls/${string}`;
 /** `traces` is search results (⌘K "search all"), not a menu item. */
 export type Section =
   | EntrySection
+  | "agent"
   | "services"
   | CallsSection
   | "aws"
@@ -20,7 +21,17 @@ export type Section =
   | "errors"
   | "issues"
   | "traces";
-const SECTIONS: Section[] = [...ENTRY_SECTIONS, "services", "aws", "mails", "logs", "errors", "issues", "traces"];
+const SECTIONS: Section[] = [
+  ...ENTRY_SECTIONS,
+  "agent",
+  "services",
+  "aws",
+  "mails",
+  "logs",
+  "errors",
+  "issues",
+  "traces",
+];
 
 /** An entry point's list: every call (what a page opens on), or its groups. */
 export type EntryView = "calls" | "overview";
@@ -36,7 +47,7 @@ const VIEWS: Record<string, { view?: EntryView; live?: boolean }> = {
  * `#/<section>?q=…` a section, every call (`&view=overview` its groups), `#/group/<section>/<key>` one group of
  * an entry point (an endpoint, an operation, a task, a consumer, a job), `#/t/<id>?from=…&tab=…` a trace: one page wherever it is opened from,
  * with `from` (the hash it was opened from) for the way back and `part`/`range` the part of its time picked, `#/app/<service>` an app's settings and versions. `view=live` (Tasks' Live was a list of its own once)
- * opens the section with Live on (`live`): it is read, never written.
+ * opens the section with Live on (`live`): it is read, never written. `#/agent/<id>` an AI coding agent's session.
  */
 export type Route =
   | { name: "home" }
@@ -61,7 +72,8 @@ export type Route =
       at?: string | undefined;
     }
   | { name: "issue"; fingerprint: string; error?: boolean | undefined; q?: string | undefined }
-  | { name: "app"; service: string };
+  | { name: "app"; service: string }
+  | { name: "session"; id: string };
 
 /** A trace id: a ULID, in Crockford's alphabet (no I, L, O or U). */
 export const TRACE_ID = /^[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -154,6 +166,12 @@ function issueOf(path: string, params: URLSearchParams): Route | null {
   };
 }
 
+/** `agent/<id>`: an AI coding agent's session. */
+function sessionOf(path: string): Route | null {
+  const session = /^agent\/([0-9A-Za-z-]{1,64})$/.exec(path);
+  return session?.[1] ? { name: "session", id: session[1] } : null;
+}
+
 /** `app/<service>`: an app's page. */
 function appOf(path: string): Route | null {
   const app = /^app\/(.+)$/.exec(path);
@@ -191,7 +209,7 @@ export function parse(hash: string): Route {
   const [path = "", query = ""] = raw.split("?");
   const params = new URLSearchParams(query);
   const q = params.get("q") ?? "";
-  const named = issueOf(path, params) ?? appOf(path);
+  const named = issueOf(path, params) ?? appOf(path) ?? sessionOf(path);
   if (named) return named;
   const trace = traceOf(path, params);
   if (trace) return trace;
@@ -219,6 +237,7 @@ export function href(route: Route): string {
   if (route.name === "trace") return traceAddress(route);
   if (route.name === "issue") return issueHref(route);
   if (route.name === "app") return `#/app/${encodeURIComponent(route.service)}`;
+  if (route.name === "session") return `#/agent/${route.id}`;
   if (route.name === "group") {
     const query = route.q ? `?${new URLSearchParams({ q: route.q })}` : "";
     return `#/group/${route.section}/${encodeURIComponent(route.key)}${query}`;
@@ -280,6 +299,7 @@ export function consoleLinks(prefix = "", newTab = false): TraceLinks {
     logs: (traceId, filters) =>
       `${prefix}${href({ name: "logs", q: [`chain:${traceId}`, filters].filter(Boolean).join(" ") })}`,
     app: (service) => `${prefix}${href({ name: "app", service })}`,
+    session: (id) => `${prefix}${href({ name: "session", id })}`,
     newTab,
   };
 }

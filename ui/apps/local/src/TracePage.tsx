@@ -43,7 +43,7 @@ function here(id: string): Extract<Route, { name: "trace" }> {
 }
 
 /** The page's padding: the full page's, or a narrow screen's (a snapshot opened on a phone). */
-const PADDING = { full: "px-6 pt-7 pb-12", compact: "px-1 pt-3 pb-8" };
+const PADDING = { full: "px-6 max-sm:px-0.5 pt-7 pb-12", compact: "px-1 pt-3 pb-8" };
 
 type Crumb = { label: string; href?: string };
 

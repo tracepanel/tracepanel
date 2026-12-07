@@ -38,6 +38,8 @@ The loop:
    Markdown to the user: what changed at runtime, where in the code, console
    links, and snapshot files in `.tracepanel/reports/` to attach to the PR.
    Put it in the PR description when you open one.
+8. `annotate` a trace with a short note on what you changed and why: the
+   user sees it on the trace, and each call in the console's Agent page.
 
 Budgets go in `tracepanel.toml`, e.g. `[budgets.\"GET /api/*\"]` with
 `sql_max = 10` and `time_max_ms = 200`; CI runs `tracepanel-agent check`.
@@ -138,6 +140,8 @@ pub struct Options {
     pub apps: bool,
     /// `--invoked-as`: how install was run, for the hints it prints (an SDK's CLI passes its own command).
     pub invoked_as: Option<String>,
+    /// `--http`: the configs name the console's `/mcp` URL instead of a command.
+    pub http: bool,
 }
 
 /// What a config runs.
@@ -203,6 +207,82 @@ pub fn split_command(line: &str) -> Result<Vec<String>, String> {
         return Err("--command needs a command".into());
     }
     Ok(words)
+}
+
+/// What a config's `tracepanel` server is: a command a client runs (stdio), or a URL it calls (Streamable HTTP).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Entry {
+    Stdio(Server),
+    /// The URL; `typed`: with `"type": "http"`, which Claude Code and VS Code need (without, Claude Code reads it as
+    /// stdio) and Cursor's remote servers go without.
+    Http {
+        url: String,
+        typed: bool,
+    },
+}
+
+impl From<Server> for Entry {
+    fn from(server: Server) -> Self {
+        Entry::Stdio(server)
+    }
+}
+
+impl Entry {
+    /// What it runs or where it is, for the output.
+    fn line(&self) -> String {
+        match self {
+            Entry::Stdio(server) => format!("`{}`", server.line()),
+            Entry::Http { url, .. } => url.clone(),
+        }
+    }
+
+    /// The same server: the same command, or the same URL however it is written.
+    fn same(&self, other: &Entry) -> bool {
+        match (self, other) {
+            (Entry::Http { url, .. }, Entry::Http { url: other, .. }) => url == other,
+            _ => self == other,
+        }
+    }
+
+    /// As `client` writes it.
+    fn for_client(&self, client: Client) -> Entry {
+        match self {
+            Entry::Http { url, .. } => Entry::Http {
+                url: url.clone(),
+                typed: matches!(client, Client::Claude | Client::Vscode),
+            },
+            stdio => stdio.clone(),
+        }
+    }
+}
+
+/// `--http`: the URL of `/mcp` on the console the store's agent serves (its `console.addr`), with `--values` and
+/// `--apps` as its options. An error when no agent serves one.
+fn http_url(options: &Options, root: &Path) -> Result<String, String> {
+    let dir = root.join(options.dir.as_deref().unwrap_or(Path::new(".tracepanel")));
+    let file = dir.join("console.addr");
+    let console = std::fs::read_to_string(&file).unwrap_or_default();
+    let console = console.trim();
+    if console.is_empty() {
+        return Err(format!(
+            "no console runs for {}: start the app (the agent it starts serves one) or \
+             `tracepanel-agent --serve 127.0.0.1:8765`, then run this again",
+            dir.display()
+        ));
+    }
+    // An agent serving every address (0.0.0.0): a client here calls it on this machine's.
+    let console = console
+        .replace("://0.0.0.0:", "://127.0.0.1:")
+        .replace("://[::]:", "://127.0.0.1:");
+    let mut url = format!("{}/mcp", console.trim_end_matches('/'));
+    let query: Vec<&str> = [(options.values, "values=1"), (options.apps, "apps=1")]
+        .into_iter()
+        .filter_map(|(on, option)| on.then_some(option))
+        .collect();
+    if !query.is_empty() {
+        url = format!("{url}?{}", query.join("&"));
+    }
+    Ok(url)
 }
 
 /// The server to write, how its command was chosen, and the other projects found beside the one it is for.
@@ -298,19 +378,18 @@ pub enum Removal {
     Emptied,
 }
 
-fn json_entry(server: &Server, unit: &str, depth: usize) -> String {
-    jsonc::object_text(
-        &[
-            ("type", "\"stdio\"".into()),
-            (
-                "command",
-                serde_json::Value::from(server.command.as_str()).to_string(),
-            ),
+fn json_entry(entry: &Entry, unit: &str, depth: usize) -> String {
+    let text = |text: &str| serde_json::Value::from(text).to_string();
+    let fields = match entry {
+        Entry::Stdio(server) => vec![
+            ("type", text("stdio")),
+            ("command", text(&server.command)),
             ("args", json_args(server)),
         ],
-        unit,
-        depth,
-    )
+        Entry::Http { url, typed: true } => vec![("type", text("http")), ("url", text(url))],
+        Entry::Http { url, typed: false } => vec![("url", text(url))],
+    };
+    jsonc::object_text(&fields, unit, depth)
 }
 
 /// The args on one line, as `["run", "tracepanel", "mcp"]` (TOML writes arrays of strings the same way).
@@ -323,8 +402,17 @@ fn json_args(server: &Server) -> String {
     format!("[{}]", args.join(", "))
 }
 
-/// What a config's server runs, said as a command line (or its URL).
-fn runs(value: &serde_json::Value) -> Option<Server> {
+/// What a config's server runs, or where it is.
+fn runs(value: &serde_json::Value) -> Option<Entry> {
+    if let Some(url) = value.get("url").and_then(serde_json::Value::as_str)
+        && value.get("command").is_none()
+    {
+        let typed = value.get("type").is_some();
+        return Some(Entry::Http {
+            url: url.to_owned(),
+            typed,
+        });
+    }
     let command = value.get("command")?.as_str()?.to_owned();
     let args = match value.get("args") {
         None => Vec::new(),
@@ -334,23 +422,23 @@ fn runs(value: &serde_json::Value) -> Option<Server> {
             .map(|arg| arg.as_str().map(str::to_owned))
             .collect::<Option<_>>()?,
     };
-    Some(Server { command, args })
+    Some(Entry::Stdio(Server { command, args }))
 }
 
-fn differs(existing: &serde_json::Value, server: &Server) -> String {
-    let existing = match (runs(existing), existing.get("url")) {
-        (Some(runs), _) => format!("runs `{}`", runs.line()),
-        (None, Some(url)) => format!("is at {url}"),
-        (None, None) => "is something else".into(),
+fn differs(existing: &serde_json::Value, entry: &Entry) -> String {
+    let existing = match runs(existing) {
+        Some(Entry::Stdio(runs)) => format!("runs `{}`", runs.line()),
+        Some(Entry::Http { url, .. }) => format!("is at {url}"),
+        None => "is something else".into(),
     };
-    format!("its \"{NAME}\" {existing}, not `{}`", server.line())
+    format!("its \"{NAME}\" {existing}, not {}", entry.line())
 }
 
 /// The server set up in a JSON config (Claude Code's, Cursor's, VS Code's) whose servers are under `key`.
 pub fn json_install(
     text: Option<&str>,
     key: &str,
-    server: &Server,
+    server: &Entry,
     force: bool,
 ) -> Result<Outcome, String> {
     let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
@@ -385,7 +473,7 @@ pub fn json_install(
         )));
     };
     let value = existing.value.to_value();
-    if runs(&value).as_ref() == Some(server) {
+    if runs(&value).is_some_and(|runs| runs.same(server)) {
         Ok(Outcome::Same)
     } else if force {
         Ok(Outcome::Replaced(jsonc::replace(
@@ -435,16 +523,23 @@ fn toml_error(text: &str, error: &toml_edit::TomlError) -> String {
     )
 }
 
-fn toml_entry(server: &Server) -> toml_edit::Table {
+fn toml_entry(entry: &Entry) -> toml_edit::Table {
     let mut table = toml_edit::Table::new();
-    table.insert("command", toml_edit::value(server.command.as_str()));
-    let args: toml_edit::Array = server.args.iter().map(String::as_str).collect();
-    table.insert("args", toml_edit::value(args));
+    match entry {
+        Entry::Stdio(server) => {
+            table.insert("command", toml_edit::value(server.command.as_str()));
+            let args: toml_edit::Array = server.args.iter().map(String::as_str).collect();
+            table.insert("args", toml_edit::value(args));
+        }
+        Entry::Http { url, .. } => {
+            table.insert("url", toml_edit::value(url.as_str()));
+        }
+    }
     table
 }
 
 /// The server set up in Codex's `config.toml`, under `[mcp_servers.tracepanel]`.
-pub fn toml_install(text: Option<&str>, server: &Server, force: bool) -> Result<Outcome, String> {
+pub fn toml_install(text: Option<&str>, server: &Entry, force: bool) -> Result<Outcome, String> {
     let text = text.unwrap_or("");
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|error| toml_error(text, &error))?;
     if !doc.contains_key("mcp_servers") {
@@ -468,6 +563,7 @@ pub fn toml_install(text: Option<&str>, server: &Server, force: bool) -> Result<
                 "args": existing.get("args").and_then(toml_edit::Item::as_array).map(|args| {
                     args.iter().map(|arg| arg.as_str()).collect::<Vec<_>>()
                 }),
+                "url": existing.get("url").and_then(toml_edit::Item::as_str),
             });
             let value = match value {
                 serde_json::Value::Object(mut map) => {
@@ -476,7 +572,7 @@ pub fn toml_install(text: Option<&str>, server: &Server, force: bool) -> Result<
                 }
                 value => value,
             };
-            if runs(&value).as_ref() == Some(server) {
+            if runs(&value).is_some_and(|runs| runs.same(server)) {
                 return Ok(Outcome::Same);
             }
             if !force {
@@ -633,7 +729,21 @@ fn delete(root: &Path, file: &str) -> Result<(), String> {
 }
 
 /// The one-line form of what an install wrote, for the output.
-fn written(client: Client, server: &Server) -> String {
+fn written(client: Client, entry: &Entry) -> String {
+    let server = match entry {
+        Entry::Stdio(server) => server,
+        Entry::Http { url, .. } => {
+            let url = serde_json::Value::from(url.as_str());
+            return match client {
+                Client::Codex => format!("[mcp_servers.{NAME}] url = {url}"),
+                Client::Cursor => format!("\"mcpServers\": {{ \"{NAME}\": {{\"url\": {url}}} }}"),
+                _ => format!(
+                    "\"{}\": {{ \"{NAME}\": {{\"type\": \"http\", \"url\": {url}}} }}",
+                    client.servers_key()
+                ),
+            };
+        }
+    };
     let args = json_args(server);
     let command = serde_json::Value::from(server.command.as_str());
     match client {
@@ -678,36 +788,61 @@ fn instruction_files(root: &Path, clients: &[Client], out: &mut impl Write) -> V
 /// couldn't be set up: one it can't read, or a `tracepanel` server that differs without `--force`.
 pub fn run(options: &Options, root: &Path, exe: &Path, out: &mut impl Write) -> bool {
     if options.uninstall {
-        uninstall(options, root, out)
-    } else {
-        let programs = project::Programs::from_env();
-        let invoked = options.invoked_as.clone().unwrap_or_else(|| {
-            let agent = if programs.which("tracepanel-agent").is_some() {
-                "tracepanel-agent".to_owned()
-            } else {
-                quote(&exe.display().to_string())
-            };
-            format!("{agent} mcp install")
-        });
-        install(
-            options,
-            root,
-            &server(options, root, exe, &programs),
-            &invoked,
-            out,
-        )
+        return uninstall(options, root, out);
+    }
+    let programs = project::Programs::from_env();
+    let invoked = options.invoked_as.clone().unwrap_or_else(|| {
+        let agent = if programs.which("tracepanel-agent").is_some() {
+            "tracepanel-agent".to_owned()
+        } else {
+            quote(&exe.display().to_string())
+        };
+        format!("{agent} mcp install")
+    });
+    if !options.http {
+        let (server, why, also) = server(options, root, exe, &programs);
+        return install(options, root, &(server.into(), why, also), &invoked, out);
+    }
+    match http_url(options, root) {
+        Ok(url) => {
+            let entry = Entry::Http { url, typed: true };
+            install(
+                options,
+                root,
+                &(entry, HTTP_WHY.into(), Vec::new()),
+                &invoked,
+                out,
+            )
+        }
+        Err(error) => {
+            let _ = writeln!(out, "{error}");
+            false
+        }
     }
 }
+
+/// Why `--http` names the console's URL, and what that asks of it.
+const HTTP_WHY: &str = "the console's /mcp, this machine only. Its port is the console's: an agent an SDK starts \
+    serves it on any free one, which changes when the agent restarts, and the configs then point nowhere. Give the \
+    console a fixed port (`tracepanel-agent --serve 127.0.0.1:8765`) or keep stdio, the default; HTTP is for \
+    clients that reach the agent only over the network (a devcontainer, another machine)";
 
 /// `invoked`: the command that runs install again, for the hint on the other clients.
 fn install(
     options: &Options,
     root: &Path,
-    (server, why, also): &(Server, String, Vec<String>),
+    (server, why, also): &(Entry, String, Vec<String>),
     invoked: &str,
     out: &mut impl Write,
 ) -> bool {
-    let _ = writeln!(out, "Command: {} ({why})", server.line());
+    match server {
+        Entry::Stdio(command) => {
+            let _ = writeln!(out, "Command: {} ({why})", command.line());
+        }
+        Entry::Http { url, .. } => {
+            let _ = writeln!(out, "URL: {url} ({why})");
+        }
+    }
     for line in also {
         let _ = writeln!(out, "{line}");
     }
@@ -737,6 +872,7 @@ fn install(
     };
     let mut ok = true;
     for client in &clients {
+        let server = &server.for_client(*client);
         let file = client.file();
         let path = root.join(file);
         let outcome = read(&path).and_then(|text| match client {
@@ -897,18 +1033,18 @@ fn uninstall(options: &Options, root: &Path, out: &mut impl Write) -> bool {
 mod tests {
     use super::*;
 
-    fn agent() -> Server {
-        Server {
+    fn agent() -> Entry {
+        Entry::Stdio(Server {
             command: "tracepanel-agent".into(),
             args: vec!["mcp".into()],
-        }
+        })
     }
 
-    fn uv() -> Server {
-        Server {
+    fn uv() -> Entry {
+        Entry::Stdio(Server {
             command: "uv".into(),
             args: vec!["run".into(), "tracepanel".into(), "mcp".into()],
-        }
+        })
     }
 
     fn text(outcome: Outcome) -> String {
@@ -1035,7 +1171,7 @@ mod tests {
         assert_eq!(
             json_install(Some(remote), "servers", &agent(), false),
             Ok(Outcome::Differs(
-                "its \"tracepanel\" is at \"http://127.0.0.1:8765/mcp\", not `tracepanel-agent mcp`"
+                "its \"tracepanel\" is at http://127.0.0.1:8765/mcp, not `tracepanel-agent mcp`"
                     .into()
             ))
         );
@@ -1178,7 +1314,7 @@ model = \"gpt-5-mini\"
     #[test]
     fn the_block_inserted_updated_and_removed() {
         let block = block();
-        assert_eq!(block.lines().count(), 31);
+        assert_eq!(block.lines().count(), 33);
 
         assert_eq!(
             block_install(None),
@@ -1273,6 +1409,7 @@ model = \"gpt-5-mini\"
             values: true,
             apps: true,
             invoked_as: None,
+            http: false,
         };
         assert_eq!(
             server(&options, &root, exe, &on_path),
@@ -1372,6 +1509,119 @@ model = \"gpt-5-mini\"
                 "as given".into(),
                 Vec::new()
             )
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn http(typed: bool) -> Entry {
+        Entry::Http {
+            url: "http://127.0.0.1:8765/mcp".into(),
+            typed,
+        }
+    }
+
+    #[test]
+    fn http_entries_as_each_client_writes_them() {
+        assert_eq!(
+            json_install(None, "mcpServers", &http(true), false),
+            Ok(Outcome::Added(
+                "{\n  \"mcpServers\": {\n    \"tracepanel\": {\n      \"type\": \"http\",\n      \
+                 \"url\": \"http://127.0.0.1:8765/mcp\"\n    }\n  }\n}\n"
+                    .into()
+            ))
+        );
+        // Cursor's: a url alone.
+        assert_eq!(
+            json_install(None, "mcpServers", &http(false), false),
+            Ok(Outcome::Added(
+                "{\n  \"mcpServers\": {\n    \"tracepanel\": {\n      \"url\": \"http://127.0.0.1:8765/mcp\"\n    }\n  }\n}\n"
+                    .into()
+            ))
+        );
+        assert_eq!(
+            toml_install(None, &http(false), false),
+            Ok(Outcome::Added(
+                "[mcp_servers.tracepanel]\nurl = \"http://127.0.0.1:8765/mcp\"\n".into()
+            ))
+        );
+        assert_eq!(http(true).for_client(Client::Cursor), http(false));
+        assert_eq!(http(false).for_client(Client::Vscode), http(true));
+
+        // The same URL, with a type or without, is the same server; a command in its place differs.
+        let typed = r#"{"mcpServers": {"tracepanel": {"type": "http", "url": "http://127.0.0.1:8765/mcp"}}}"#;
+        assert_eq!(
+            json_install(Some(typed), "mcpServers", &http(false), false),
+            Ok(Outcome::Same)
+        );
+        let toml = "[mcp_servers.tracepanel]\nurl = \"http://127.0.0.1:8765/mcp\"\n";
+        assert_eq!(
+            toml_install(Some(toml), &http(false), false),
+            Ok(Outcome::Same)
+        );
+        assert_eq!(
+            json_install(Some(typed), "mcpServers", &agent(), false),
+            Ok(Outcome::Differs(
+                "its \"tracepanel\" is at http://127.0.0.1:8765/mcp, not `tracepanel-agent mcp`"
+                    .into()
+            ))
+        );
+        assert_eq!(
+            toml_install(Some(toml), &agent(), false),
+            Ok(Outcome::Differs(
+                "its \"tracepanel\" is at http://127.0.0.1:8765/mcp, not `tracepanel-agent mcp`"
+                    .into()
+            ))
+        );
+        assert_eq!(
+            json_install(Some(CLAUDE), "mcpServers", &http(true), false),
+            Ok(Outcome::Differs(
+                "its \"tracepanel\" runs `tracepanel-agent mcp`, not http://127.0.0.1:8765/mcp"
+                    .into()
+            ))
+        );
+        assert_eq!(
+            text(json_install(Some(CLAUDE), "mcpServers", &http(true), true).unwrap()),
+            "{\n  \"mcpServers\": {\n    \"tracepanel\": {\n      \"type\": \"http\",\n      \
+             \"url\": \"http://127.0.0.1:8765/mcp\"\n    }\n  }\n}\n"
+        );
+    }
+
+    #[test]
+    fn the_url_of_the_console_that_runs() {
+        let root = std::env::temp_dir().join(format!("tracepanel-http-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let options = Options {
+            uninstall: false,
+            clients: None,
+            command: None,
+            force: false,
+            instructions: true,
+            dir: None,
+            values: false,
+            apps: false,
+            invoked_as: None,
+            http: true,
+        };
+        assert_eq!(
+            http_url(&options, &root),
+            Err(format!(
+                "no console runs for {}: start the app (the agent it starts serves one) or \
+                 `tracepanel-agent --serve 127.0.0.1:8765`, then run this again",
+                root.join(".tracepanel").display()
+            ))
+        );
+
+        std::fs::create_dir_all(root.join(".tp")).unwrap();
+        std::fs::write(root.join(".tp/console.addr"), "http://0.0.0.0:8765/\n").unwrap();
+        let options = Options {
+            dir: Some(".tp".into()),
+            values: true,
+            apps: true,
+            ..options
+        };
+        assert_eq!(
+            http_url(&options, &root),
+            Ok("http://127.0.0.1:8765/mcp?values=1&apps=1".into())
         );
         std::fs::remove_dir_all(root).unwrap();
     }

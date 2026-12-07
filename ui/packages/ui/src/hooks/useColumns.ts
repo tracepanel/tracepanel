@@ -7,8 +7,8 @@ export interface ColumnSpec {
   /** The default width in rem; none for the one column that takes the width the others leave. */
   width?: number;
   /**
-   * The column that takes the rest: the least it keeps, in rem, before the others drop (a query's name and where it
-   * came from say more than its share). None: the table's usual least.
+   * The column that takes the rest: the least it keeps, in rem, before the others drop, more than the usual (a query's
+   * name and where it came from say more than its share) or less (a few short words). None: the table's usual least.
    */
   min?: number;
   /** Hidden until the reader shows it from the columns menu. */

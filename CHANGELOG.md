@@ -4,6 +4,9 @@
 
 ### Added
 
+- The console and the panel work on a phone: lists keep their name column,
+  dialogs open full screen, the panel spans the screen's bottom with a drag
+  tab, and controls take a fingertip's tap.
 - `tracepanel-agent mcp install` sets the MCP server up for Claude Code,
   Cursor, VS Code and Codex in the project, with when to use it in
   `AGENTS.md` and `CLAUDE.md`. `mcp uninstall` takes it out.
@@ -23,9 +26,27 @@
 - MCP Apps, off by default (`mcp --apps`): `get_trace`, `compare_traces` and
   `report` show the trace in chat apps that render them, such as Claude and
   ChatGPT. Other clients get the same text.
+- MCP over Streamable HTTP at `/mcp` on the console's port, this machine
+  only (`TRACEPANEL_MCP_REMOTE=1` and the agent's token for others).
+  `mcp install --http` writes the URL. `?values=1` and `?apps=1` go in it.
+- MCP: answers follow a chain of calls into other projects on this machine
+  through their agents, as the console does, with their console links.
+- The console's Agent page: each MCP session's calls as a timeline, with
+  verdicts, traces, before and after, and reports. `annotate` and `report`
+  add notes to a trace. `by:agent` and `session:` find the agent's traces.
+
+### Security
+
+- Callers from other machines (an app in a container, the LAN) need the
+  store's token, `agent.token` or `TRACEPANEL_AGENT_TOKEN`, for the trace
+  intake, the console and OTLP. This machine needs none, as before.
+- The console refuses a `Host` another site may own (DNS rebinding) and
+  writes or EXPLAIN from other sites' pages, with a 403 that says why.
 
 ### Changed
 
+- The store's format is now version 25. The agent starts a new store file,
+  `traces.v25.sqlite3`, and doesn't read the old one, which you can delete.
 - Share gets its file from the agent, which makes it for `report` too. A
   snapshot with values shows the query plans it carries.
 - The agent is no longer published to Maven Central: the Java SDK downloads

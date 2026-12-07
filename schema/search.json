@@ -100,6 +100,14 @@
       "type": "text",
       "help": "The app that recorded it (service.name): service:shop"
     },
+    "session": {
+      "type": "text",
+      "help": "Named by this AI agent session's tool calls (id from Agent)"
+    },
+    "by": {
+      "type": "text",
+      "help": "agent: made by an AI agent's request tool"
+    },
     "since": {
       "type": "time",
       "help": "Started at or after: since:15m, since:2026-10-07T13:30"

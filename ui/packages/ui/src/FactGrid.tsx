@@ -61,7 +61,7 @@ function FactCopy({ text, label }: { text: string; label: string }) {
     <CopyButton
       text={text}
       label={`Copy ${label.toLowerCase()}`}
-      className="size-5 shrink-0 opacity-0 transition-opacity group-hover/fact:opacity-100 focus-visible:opacity-100"
+      className="size-5 shrink-0 opacity-0 transition-opacity group-hover/fact:opacity-100 [@media(hover:none)]:opacity-100 focus-visible:opacity-100"
     />
   );
 }
