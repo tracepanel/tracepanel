@@ -22,6 +22,12 @@
   `report` show the trace in chat apps that render them, such as Claude and
   ChatGPT. Other clients get the same text.
 
+### Security
+
+- Callers from other machines (an app in a container, the LAN) need the
+  store's token, `agent.token` or `TRACEPANEL_AGENT_TOKEN`, for the trace
+  intake, the console and OTLP. This machine needs none, as before.
+
 ### Changed
 
 - Share gets its file from the agent, which makes it for `report` too. A
