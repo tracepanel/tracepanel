@@ -1195,9 +1195,16 @@ fn chain_section(chain: &Chain, id: &str) -> Option<String> {
                     ))
         })
         .collect();
+    let listed = chain.members.len() - 1;
+    // A limit left some out: the counts below are of the first ones.
+    let cut = if chain.left_out > 0 {
+        format!(", the first {listed} of {}", listed + chain.left_out)
+    } else {
+        String::new()
+    };
     let mut out = format!(
-        "chain: {} down its calls ({}); logs → search_logs trace:{id}",
-        compact::count(chain.members.len() as i64 - 1, "trace", "traces"),
+        "chain: {} down its calls ({}){cut}; logs → search_logs trace:{id}",
+        compact::count(listed as i64, "trace", "traces"),
         apps.join(", ")
     );
     out.push_str(&neighbours_lines(chain));
@@ -1218,6 +1225,12 @@ fn chain_section(chain: &Chain, id: &str) -> Option<String> {
             compact::text(&issue, "title"),
             compact::text(&issue, "hint"),
         ));
+        if !cut.is_empty() {
+            out.push_str(&format!(
+                "\n  counted in the first {listed} traces of {}: there are more",
+                listed + chain.left_out
+            ));
+        }
     }
     if !loud.is_empty() {
         let dumps = if loud.iter().any(compact::is_dump) {
@@ -1376,4 +1389,52 @@ fn untraced_section(chain: &Chain, now: i64) -> Option<String> {
         out.push_str(&format!("\n  {host}: {calls}, as {}", names[0]));
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracepanel_store_local::Member;
+
+    fn member(id: &str, project: Option<&str>) -> Member {
+        Member {
+            doc: json!({"id": id, "kind": "http", "name": "GET /authors/1", "start": 0, "duration": 1000,
+                        "status": "ok", "attrs": {"service.name": "api"}, "spans": [], "logs": []}),
+            parent: project.map(|_| 0),
+            via: project.map(|_| "CALL".to_owned()),
+            level: usize::from(project.is_some()),
+            shift: 0,
+            project: project.map(str::to_owned),
+            row: None,
+        }
+    }
+
+    #[test]
+    fn a_cut_chain_says_how_many_it_holds_of_how_many() {
+        let mut chain = Chain {
+            members: vec![
+                member("ROOT", None),
+                member("API1", Some("api")),
+                member("API2", Some("api")),
+            ],
+            capped: true,
+            left_out: 3,
+        };
+
+        let cut = chain_section(&chain, "ROOT").unwrap();
+        chain.left_out = 0;
+        chain.capped = false;
+        let whole = chain_section(&chain, "ROOT").unwrap();
+
+        assert_eq!(
+            cut.lines().next(),
+            Some(
+                "chain: 2 traces down its calls (api), the first 2 of 5; logs → search_logs trace:ROOT"
+            )
+        );
+        assert_eq!(
+            whole.lines().next(),
+            Some("chain: 2 traces down its calls (api); logs → search_logs trace:ROOT")
+        );
+    }
 }
