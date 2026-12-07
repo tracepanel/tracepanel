@@ -3,6 +3,7 @@
 //! The console's API (`schema/openapi.yaml`), read from the store. EXPLAIN and switching users need the app's
 //! framework: the app serves them itself and forwards the rest here (Django's `/__tracepanel__/`).
 
+pub mod access;
 mod explain;
 mod explainable;
 mod fresh;
@@ -156,10 +157,14 @@ pub async fn serve_on(
     activity: Activity,
     sink: Option<Sink>,
 ) -> std::io::Result<()> {
+    let access = activity.access.clone();
     let app = match sink {
         Some(sink) => router(reader, activity).merge(ingest(sink)),
         None => router(reader, activity),
     };
+    // Other machines only with the token, the page's browser traces (`/api/ingest`) too.
+    let app = access::guarded(app, access, listener.local_addr()?.port());
+    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     axum::serve(listener, app).await
 }
 

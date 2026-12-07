@@ -149,6 +149,40 @@ The Python and JavaScript SDKs also have `tracepanel dev`, which runs the agent
 in the foreground, and `tracepanel run <command>`, which turns Tracepanel on for
 one command.
 
+### An app in a container
+
+An app in a container reaches the agent on the host only when the agent
+listens on an address the container can reach. Other machines on your
+network can reach that address too, so they need the agent's token. The
+agent makes it the first time, in `.tracepanel/agent.token`, readable by you
+only, and keeps it across restarts. Your app sends it from
+`TRACEPANEL_AGENT_TOKEN`. Pass it from the host's environment as the stack
+starts. Never write it into the image or the compose file:
+
+```yaml
+services:
+  api:
+    environment:
+      TRACEPANEL_AGENT: tcp:host.docker.internal:7701
+      TRACEPANEL_CONSOLE_URL: http://host.docker.internal:7702/
+      TRACEPANEL_AGENT_TOKEN: ${TRACEPANEL_AGENT_TOKEN:?see .tracepanel/agent.token}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+```
+
+```bash
+tracepanel-agent --listen tcp:0.0.0.0:7701 --serve 0.0.0.0:7702
+TRACEPANEL_AGENT_TOKEN=$(cat .tracepanel/agent.token) docker compose up
+```
+
+On Linux, the Docker bridge's address, such as `tcp:172.17.0.1:7701`, keeps
+the rest of the network out. This machine needs no token. To open the
+console from another machine, open its address once with `?token=` and the
+token. The console moves it into a cookie for its port. OpenTelemetry
+exporters send it as a header:
+`OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>`. To pick the
+token yourself, set `TRACEPANEL_AGENT_TOKEN` for the agent too.
+
 ## OpenTelemetry
 
 The agent takes OpenTelemetry spans over OTLP/HTTP on `127.0.0.1:4318`, where
@@ -292,6 +326,8 @@ unless the server runs with `--values`.
 Traces stay in `.tracepanel/` in your project. Add it to `.gitignore`. The
 agent sends nothing anywhere. By default the console and the OTLP intake
 listen on `127.0.0.1`, and the agent takes traces from this machine only.
+Where it listens on other addresses, other machines need its token (see
+[An app in a container](#an-app-in-a-container)).
 Tracepanel masks values under names that look secret, such as passwords,
 tokens and keys.
 

@@ -4,8 +4,10 @@
 //! (`--otlp`, else `TRACEPANEL_OTLP`, else 127.0.0.1:4318, where they send them unless told otherwise). Its addresses
 //! go to `<dir>/agent.addr` and `<dir>/console.addr`, where the SDKs look for them, and `<dir>/otlp.addr` while it
 //! takes OTLP. One agent serves a store: it holds `<dir>/agent.lock` while it
-//! runs, and another started on the same store exits at once with status 3 (`ALREADY_RUNS`). With `TRACEPANEL_API_KEY` set, it also sends the traces it keeps
-//! to Tracepanel Cloud (`tracepanel-sender`).
+//! runs, and another started on the same store exits at once with status 3 (`ALREADY_RUNS`). Where other machines
+//! reach one of its addresses (`0.0.0.0`, for an app in a container), they need the store's token: `<dir>/agent.token`,
+//! or `TRACEPANEL_AGENT_TOKEN` (`tracepanel_protocol::access`). With `TRACEPANEL_API_KEY` set, it also sends the
+//! traces it keeps to Tracepanel Cloud (`tracepanel-sender`).
 
 #[cfg(all(target_arch = "arm", target_env = "musl"))]
 mod arm_eabi;
@@ -21,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::time::Duration;
-use tracepanel_protocol::{Activity, Batch, Listener, Received, Sink};
+use tracepanel_protocol::{Activity, Batch, Listener, Received, Sink, access};
 use tracepanel_sender::Sender;
 use tracepanel_server::neighbors::{OtlpHolder, Registration};
 use tracepanel_store_local::{self as store_local, Store};
@@ -43,6 +45,8 @@ const USAGE: &str = "usage: tracepanel-agent [--dir DIR] [--listen unix|tcp:HOST
   --dir        the project's store directory (default .tracepanel)
   --listen     where SDKs connect: a unix socket (default; not on Windows) or TCP, e.g. tcp:127.0.0.1:0
   --serve      also serve the console (UI and API), e.g. 127.0.0.1:8765 (port 0: any free one)
+               Other machines (an app in a container) reach an address such as 0.0.0.0:PORT only with the
+               token in DIR/agent.token, made then, or $TRACEPANEL_AGENT_TOKEN: SDKs read that variable
   --otlp       take OpenTelemetry exporters' spans over OTLP/HTTP here, or off (default $TRACEPANEL_OTLP, else
                127.0.0.1:4318). One agent per machine gets a port: give each project's its own, as
                TRACEPANEL_OTLP=127.0.0.1:4319 in that project's environment
@@ -501,7 +505,28 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open(&store_path)?;
     let listener = bind(&dir, listen.as_deref()).await?;
     let address = listener.address()?;
-    let activity = Activity::default();
+    let otlp_wanted = otlp_address(otlp.as_deref(), std::env::var(OTLP_ENV).ok().as_deref());
+    let mut activity = Activity::default();
+    // Listening where other machines reach it (an app in a container): they need the token.
+    let token_line = match others_reach(listen.as_deref(), serve.as_deref(), otlp_wanted.as_deref())
+    {
+        Some(address) => {
+            let env = std::env::var(access::TOKEN_ENV).ok();
+            let (token, source) = access::token(&dir, env.as_deref())?;
+            activity.access = access::Access::with_token(&token);
+            Some(match source {
+                access::Source::Env => format!(
+                    "from {} (other machines reach {address}: they send it)",
+                    access::TOKEN_ENV
+                ),
+                access::Source::File(file) => format!(
+                    "{} (other machines reach {address}: they send it)",
+                    file.display()
+                ),
+            })
+        }
+        None => None,
+    };
     activity.touch();
 
     let (queue, frames) = sync_channel::<Message>(QUEUE);
@@ -527,7 +552,6 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let sender = queue.clone();
     let sink: Sink = Arc::new(move |batch: Batch| enqueue(&sender, batch));
 
-    let otlp_wanted = otlp_address(otlp.as_deref(), std::env::var(OTLP_ENV).ok().as_deref());
     // The agent says whose it is on its OTLP port: another project's agent that wants the same one names it.
     let project = tracepanel_server::neighbors::project(&dir.to_string_lossy());
     let OtlpStart {
@@ -563,6 +587,9 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(cloud) = &cloud_line {
         println!("  cloud    {cloud}");
+    }
+    if let Some(token) = &token_line {
+        println!("  token    {token}");
     }
     match idle_exit {
         Some(seconds) => println!("Ctrl-C stops it; it exits after {seconds} s unused"),
@@ -711,6 +738,22 @@ async fn say_otlp_missed(missed: tracepanel_server::Otlp, own: String) {
         OtlpHolder::Other
     };
     eprintln!("tracepanel-agent: {}", otlp_missed_line(&missed, &holder));
+}
+
+/// The first of the agent's addresses other machines reach (`--listen tcp:`, `--serve`, OTLP), if any.
+fn others_reach<'a>(
+    listen: Option<&'a str>,
+    serve: Option<&'a str>,
+    otlp: Option<&'a str>,
+) -> Option<&'a str> {
+    [
+        listen.and_then(|listen| listen.strip_prefix("tcp:")),
+        serve,
+        otlp,
+    ]
+    .into_iter()
+    .flatten()
+    .find(|address| access::reaches_others(address))
 }
 
 /// Serves the console on `addr`, and writes where to find it: its URL, its task, and this agent's entry among its
