@@ -292,6 +292,8 @@ unless the server runs with `--values`.
 Traces stay in `.tracepanel/` in your project. Add it to `.gitignore`. The
 agent sends nothing anywhere. By default the console and the OTLP intake
 listen on `127.0.0.1`, and the agent takes traces from this machine only.
+The console answers a `Host` of `localhost`, an IP address or the name
+given to `--serve`, and takes no writes from other sites' pages.
 Tracepanel masks values under names that look secret, such as passwords,
 tokens and keys.
 

@@ -29,6 +29,11 @@
 - The agent is no longer published to Maven Central: the Java SDK downloads
   it from npm, as the other SDKs do. Versions already there stay.
 
+### Security
+
+- The console refuses a `Host` another site may own (DNS rebinding) and
+  writes or EXPLAIN from other sites' pages, with a 403 that says why.
+
 ## 0.17.0 (2026-11-20)
 
 ### Changed

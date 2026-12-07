@@ -738,8 +738,20 @@ async fn start_console(
         reader,
         activity.clone(),
         sink.clone(),
+        served_name(addr),
     ));
     Ok((url, task, registration))
+}
+
+/// The host name of `--serve HOST:PORT`, which browsers may then send as `Host` (an IP address or `localhost` they may
+/// send anyway).
+fn served_name(addr: &str) -> Vec<String> {
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
+    if host.is_empty() || host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok() {
+        Vec::new()
+    } else {
+        vec![host.to_owned()]
+    }
 }
 
 /// The listener SDKs connect to: `tcp:HOST:PORT`, else a unix socket where there are any, else TCP on a free port.
@@ -867,9 +879,12 @@ async fn serve_console(
     reader: store_local::Reader,
     activity: Activity,
     sink: tracepanel_protocol::Sink,
+    names: Vec<String>,
 ) {
     // The console takes a page's browser traces too, on its own address (a dev server proxies it to the page).
-    if let Err(error) = tracepanel_server::serve_on(listener, reader, activity, Some(sink)).await {
+    if let Err(error) =
+        tracepanel_server::serve_on(listener, reader, activity, Some(sink), names).await
+    {
         eprintln!("tracepanel-agent: console stopped: {error}");
     }
 }
@@ -1014,6 +1029,18 @@ mod tests {
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn the_name_given_to_serve() {
+        assert_eq!(
+            served_name("devbox.lan:7702"),
+            vec!["devbox.lan".to_owned()]
+        );
+        assert_eq!(served_name("localhost:0"), vec!["localhost".to_owned()]);
+        assert_eq!(served_name("127.0.0.1:0"), Vec::<String>::new());
+        assert_eq!(served_name("0.0.0.0:7702"), Vec::<String>::new());
+        assert_eq!(served_name("[::1]:7702"), Vec::<String>::new());
     }
 
     #[test]
