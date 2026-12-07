@@ -10,6 +10,8 @@
 - `mcp install` writes the project's SDK command (`uv run tracepanel mcp`,
   `npx @tracepanel/js mcp`, `go run …`), found from the directory up.
   `--dir`, `--values` and `--apps` go after `--command` too.
+- `mcp install --invoked-as CMD`: an SDK's CLI passes how it was run, and the
+  hints install prints name that command, not `tracepanel-agent`.
 - MCP: `request` and `request_write` call the app on this machine and return
   the trace it left. `check` says PASS or FAIL against the budgets in
   `tracepanel.toml` and the baseline `baseline_save` keeps.

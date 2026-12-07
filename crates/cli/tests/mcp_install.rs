@@ -44,12 +44,13 @@ fn no_client_files_sets_up_claude_code() {
         out,
         format!(
             "Command: {} mcp (no Python, JavaScript or Go project with Tracepanel here; tracepanel-agent isn't on PATH: the full path to this one)
-No coding agent's files here: setting up Claude Code. For others: tracepanel-agent mcp install --client cursor, vscode, codex or all
+No coding agent's files here: setting up Claude Code. For others: {} mcp install --client cursor, vscode, codex or all
 .mcp.json: added for Claude Code
   \"mcpServers\": {{ \"tracepanel\": {{\"type\": \"stdio\", \"command\": {command}, \"args\": [\"mcp\"]}} }}
 AGENTS.md: added the instructions, between <!-- tracepanel:start --> and <!-- tracepanel:end -->
 Claude Code asks to approve the servers in .mcp.json the first time it starts here.
 ",
+            exe.display(),
             exe.display()
         )
     );
@@ -107,6 +108,9 @@ fn a_project_gets_its_sdks_command() {
             ".tp",
             "--values",
             "--apps",
+            // As the SDK's CLI passes it: the hint names the command that was run.
+            "--invoked-as",
+            "uv run tracepanel mcp install",
         ],
     );
 
@@ -114,7 +118,7 @@ fn a_project_gets_its_sdks_command() {
     assert_eq!(
         out,
         "Command: uv run tracepanel mcp --dir .tp --values --apps (pyproject.toml, uv.lock: a Python project with uv)
-No coding agent's files here: setting up Claude Code. For others: tracepanel-agent mcp install --client cursor, vscode, codex or all
+No coding agent's files here: setting up Claude Code. For others: uv run tracepanel mcp install --client cursor, vscode, codex or all
 .mcp.json: added for Claude Code
   \"mcpServers\": { \"tracepanel\": {\"type\": \"stdio\", \"command\": \"uv\", \"args\": [\"run\", \"tracepanel\", \"mcp\", \"--dir\", \".tp\", \"--values\", \"--apps\"]} }
 Claude Code asks to approve the servers in .mcp.json the first time it starts here.

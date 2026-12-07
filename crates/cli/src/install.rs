@@ -136,6 +136,8 @@ pub struct Options {
     pub dir: Option<PathBuf>,
     pub values: bool,
     pub apps: bool,
+    /// `--invoked-as`: how install was run, for the hints it prints (an SDK's CLI passes its own command).
+    pub invoked_as: Option<String>,
 }
 
 /// What a config runs.
@@ -678,19 +680,31 @@ pub fn run(options: &Options, root: &Path, exe: &Path, out: &mut impl Write) -> 
     if options.uninstall {
         uninstall(options, root, out)
     } else {
+        let programs = project::Programs::from_env();
+        let invoked = options.invoked_as.clone().unwrap_or_else(|| {
+            let agent = if programs.which("tracepanel-agent").is_some() {
+                "tracepanel-agent".to_owned()
+            } else {
+                quote(&exe.display().to_string())
+            };
+            format!("{agent} mcp install")
+        });
         install(
             options,
             root,
-            &server(options, root, exe, &project::Programs::from_env()),
+            &server(options, root, exe, &programs),
+            &invoked,
             out,
         )
     }
 }
 
+/// `invoked`: the command that runs install again, for the hint on the other clients.
 fn install(
     options: &Options,
     root: &Path,
     (server, why, also): &(Server, String, Vec<String>),
+    invoked: &str,
     out: &mut impl Write,
 ) -> bool {
     let _ = writeln!(out, "Command: {} ({why})", server.line());
@@ -705,7 +719,7 @@ fn install(
                 let _ = writeln!(
                     out,
                     "No coding agent's files here: setting up Claude Code. For others: \
-                     tracepanel-agent mcp install --client cursor, vscode, codex or all"
+                     {invoked} --client cursor, vscode, codex or all"
                 );
                 vec![Client::Claude]
             } else {
@@ -1258,6 +1272,7 @@ model = \"gpt-5-mini\"
             dir: Some(".tp".into()),
             values: true,
             apps: true,
+            invoked_as: None,
         };
         assert_eq!(
             server(&options, &root, exe, &on_path),
