@@ -1999,6 +1999,30 @@ rules: no errors, no new issues; budgets {} [budgets]; baseline {}
 }
 
 #[tokio::test]
+async fn a_baseline_takes_each_endpoints_latest_traces() {
+    // GET / before its fix, then ten times after: the baseline is the code as it is now.
+    let mut docs = vec![example("python-django-n-plus-one.json")];
+    docs.extend((10..20).map(|at| fixed_root(&format!("01M4GPC1ESW50X1ZHJJ3ZNP7{at}"))));
+    let dir = project("baseline-latest", &[], &docs);
+    let server = Server::new(dir.clone(), false);
+
+    let (saved, _) = tool(&server, "baseline_save", json!({"query": "route:/"})).await;
+
+    assert_eq!(
+        saved,
+        format!(
+            "baseline saved to {}: 1 endpoint from 10 traces (each endpoint's latest 10: older ones may be of code \
+that has changed since)
+GET / · the latest 10 of 11 calls · p50 6 ms · 2 SQL per call · 0 issues
+
+check compares with it: slower than 2× its p50 (and by 50 ms), more SQL per call, issues it doesn't list. Save \
+it again to move it.",
+            dir.join("baseline.json").display()
+        )
+    );
+}
+
+#[tokio::test]
 async fn check_without_budgets_or_baseline_holds_to_the_previous_trace() {
     let server = Server::new(
         store(
