@@ -167,7 +167,7 @@ fn side(doc: &Value, link: Option<&String>) -> Value {
         "status": text(doc, "status"),
         "http_status": doc["attrs"]["http.status_code"].as_i64(),
         "issues": doc["issues"].as_array().map_or(0, Vec::len),
-        "link": link,
+        "console_url": link,
     })
 }
 
@@ -459,6 +459,7 @@ pub(crate) fn report(server: &Server, args: &Value) -> Result<Answer, Refusal> {
         },
         "values": server.values,
         "markdown": markdown,
+        "console": after_link,
     });
     if written {
         markdown.push_str(&format!(
