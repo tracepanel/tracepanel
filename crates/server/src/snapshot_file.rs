@@ -12,7 +12,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde_json::Value;
 use std::io::Write;
-use tracepanel_store_local::Reader;
+use tracepanel_store_local::{Reader, Remote};
 
 /// Where the console finds the snapshot it was opened from (`readSnapshot`).
 const GLOBAL: &str = "__TRACEPANEL_SNAPSHOT__";
@@ -175,20 +175,16 @@ fn page(snapshot: Option<&Value>, title: &str) -> Result<String, String> {
     ))
 }
 
-/// A trace's snapshot (`Reader::snapshot`): its chain with other projects' traces (their agents' consoles asked, this
-/// agent's own console `console` left out). None when the trace isn't stored.
+/// A trace's snapshot (`Reader::snapshot`): its chain with other projects' traces, as `remote` has them (their agents
+/// asked, `neighbors::Asking`). None when the trace isn't stored.
 pub fn snapshot_data(
     reader: &Reader,
     id: &str,
     values: bool,
-    console: Option<&str>,
+    remote: Remote,
 ) -> Result<Option<Value>, String> {
-    let remote = |owner: &str| match console {
-        Some(console) => crate::neighbours_served(reader, owner, console),
-        None => Ok(Vec::new()),
-    };
     reader
-        .snapshot(id, values, &remote)
+        .snapshot(id, values, remote)
         .map_err(|error| format!("the store can't be read: {error}"))
 }
 
@@ -199,9 +195,9 @@ pub fn snapshot_file(
     id: &str,
     values: bool,
     plans: Option<&Value>,
-    console: Option<&str>,
+    remote: Remote,
 ) -> Result<Option<String>, String> {
-    let Some(mut snapshot) = snapshot_data(reader, id, values, console)? else {
+    let Some(mut snapshot) = snapshot_data(reader, id, values, remote)? else {
         return Ok(None);
     };
     if values && let Some(plans) = plans.filter(|plans| plans.is_object()) {

@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracepanel_protocol::{Activity, Batch, Sink, Thresholds, browsers};
 use tracepanel_store_local::{
-    Chain, ReadError, Reader, Selection, Served, ServedCalls, call_summary, chain_issues,
+    Chain, Neighbours, ReadError, Reader, Selection, ServedCalls, call_summary, chain_issues,
     log_summary,
 };
 
@@ -407,35 +407,9 @@ async fn related(State(reader): State<Shared>, Path(id): Path<String>) -> Respon
 /// span, the trace, the project). Blocking: asks the other agents on this machine.
 fn served_by_neighbours(reader: &Reader, id: &str) -> ServedCalls {
     match IDENTITY.get() {
-        Some((_, console)) => neighbours_served(reader, id, console),
+        Some((_, console)) => neighbors::Asking::except_console(console).served(reader, id),
         None => Ok(Vec::new()),
     }
-}
-
-/// The calls of trace `id` other projects' agents answered: their consoles asked, all but `console` (this agent's).
-fn neighbours_served(reader: &Reader, id: &str, console: &str) -> ServedCalls {
-    let unanswered = reader.unanswered_calls(id)?;
-    if unanswered.is_empty() {
-        return Ok(Vec::new());
-    }
-    let neighbours = neighbors::neighbours(console);
-    Ok(unanswered
-        .iter()
-        .filter_map(|(w3c_trace, w3c_span, span)| {
-            neighbours.iter().find_map(|neighbour| {
-                let mut found = neighbors::ask(neighbour, w3c_trace, w3c_span)?;
-                let doc = found.as_object_mut()?.remove("detail")?;
-                let project = found["project"].as_str().unwrap_or_default().to_owned();
-                found["span_id"] = Value::from(span.clone());
-                Some(Served {
-                    via: span.clone(),
-                    doc,
-                    project,
-                    row: found,
-                })
-            })
-        })
-        .collect())
 }
 
 /// The scope asked for: `scope=trace` the trace alone, else (`chain`, the default) with the traces down its calls;
@@ -659,10 +633,10 @@ async fn snapshot_page(
         }
     };
     let values = asked["values"] == true;
-    let console = IDENTITY.get().map(|(_, console)| console.clone());
     let reader = reader.clone();
     let made = tokio::task::spawn_blocking(move || {
-        snapshot_file(&reader, &id, values, asked.get("plans"), console.as_deref())
+        let remote = |owner: &str| served_by_neighbours(&reader, owner);
+        snapshot_file(&reader, &id, values, asked.get("plans"), &remote)
     })
     .await;
     match made {
@@ -1061,17 +1035,7 @@ async fn remote_calls(unanswered: Vec<(String, String, String)>) -> Vec<Value> {
     }
     let console = console.clone();
     tokio::task::spawn_blocking(move || {
-        let neighbours = neighbors::neighbours(&console);
-        unanswered
-            .iter()
-            .filter_map(|(w3c_trace, w3c_span, span)| {
-                neighbours.iter().find_map(|neighbour| {
-                    let mut found = neighbors::ask(neighbour, w3c_trace, w3c_span)?;
-                    found["span_id"] = Value::from(span.clone());
-                    Some(found)
-                })
-            })
-            .collect()
+        neighbors::Asking::except_console(&console).answers(&unanswered)
     })
     .await
     .unwrap_or_default()

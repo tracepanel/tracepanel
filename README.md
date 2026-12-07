@@ -257,6 +257,13 @@ variables unless you start the server with `--values`. The
 [AI coding agents](https://tracepanel.dev/docs/ai-agents) page lists the tools
 and the setup for each editor.
 
+When each service runs in a project of its own, with its own agent and store,
+the answers follow a chain of calls into the other projects, as the console
+does. The server asks their agents on this machine, even when no agent runs
+for its own project. Their traces come with their project's name and a link
+to its console. An agent that doesn't answer in time is named, and its traces
+are left out.
+
 `request` makes a GET request to your app and returns the response with the
 trace it left, so the coding agent reproduces a bug without a shell.
 `request_write` sends POST, PUT, PATCH and DELETE, and your editor asks you

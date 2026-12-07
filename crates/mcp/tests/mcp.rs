@@ -2831,9 +2831,14 @@ async fn the_viewer_and_the_snapshots_it_asks_for() {
 
     // One part: the snapshot the console's Share makes, as JSON.
     let reader = tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&dir));
-    let mut snapshot = tracepanel_server::snapshot_data(&reader, N_PLUS_ONE, false, None)
-        .unwrap()
-        .unwrap();
+    let mut snapshot = tracepanel_server::snapshot_data(
+        &reader,
+        N_PLUS_ONE,
+        false,
+        &tracepanel_store_local::no_remote,
+    )
+    .unwrap()
+    .unwrap();
     let part = &replies[4]["result"];
     let mut sent: Value =
         serde_json::from_str(part["structuredContent"]["data"].as_str().unwrap()).unwrap();
@@ -2865,6 +2870,195 @@ async fn the_viewer_and_the_snapshots_it_asks_for() {
         replies[6]["result"],
         json!({"content": [{"type": "text", "text": "trace 01M4GPC1BHG83SW8X460V23TM9 is not stored"}], "isError": true})
     );
+}
+
+/// A project's store, as `<project>/.tracepanel` in a folder of the test's own: its agent's project is `project`.
+fn project_store(base: &Path, project: &str, docs: &[Value]) -> PathBuf {
+    let dir = base.join(project).join(".tracepanel");
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir, docs);
+    dir
+}
+
+/// Says in the registry that an agent serves `dir`'s console at `console`, answering with `token`.
+fn register(registry: &Path, name: &str, dir: &Path, console: &str, token: &str) {
+    std::fs::create_dir_all(registry).unwrap();
+    std::fs::write(
+        registry.join(format!("{name}.json")),
+        json!({"pid": 1, "dir": dir, "console": console, "token": token}).to_string(),
+    )
+    .unwrap();
+}
+
+/// Per-repo mode: the BFF's project and the API's each have a store and an agent. The MCP server in the BFF's
+/// project follows the chain into the API's store as the console does: asked through the registry, with the token, no
+/// agent of its own needed; a neighbour gone is dropped, one that doesn't answer is said and slows one answer only.
+// Two threads: the snapshots below ask the neighbour, served on this runtime, from the test's own thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chain_goes_on_into_another_projects_store_through_its_agent() {
+    let base =
+        std::env::temp_dir().join(format!("tracepanel-mcp-{}-neighbours", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let registry = base.join("cache").join("agents");
+    // SAFETY: no other test of this binary reads the registry: their servers ask no neighbours.
+    unsafe { std::env::set_var("TRACEPANEL_CACHE_DIR", base.join("cache")) };
+    let token = tracepanel_server::neighbors::token();
+    tracepanel_server::identify(token.clone(), "http://127.0.0.1:1/".to_owned());
+
+    let start = tracepanel_store_local::search::now_us() - 5_000_000;
+    let mut docs = chain_docs(start);
+    docs[1]["spans"][1]["attrs"]["db.params"] = json!(["secret-author"]);
+    docs[1]["profile"] = quick_profile();
+    let bff = project_store(&base, "library-bff", &docs[..1]);
+    let api = project_store(&base, "library-api", &docs[1..]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let console = format!("http://{}/", listener.local_addr().unwrap());
+    let agent = tracepanel_server::router(
+        tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&api)),
+        tracepanel_protocol::Activity::default(),
+    );
+    tokio::spawn(axum::serve(listener, agent).into_future());
+    register(&registry, "api", &api, &console, &token);
+    let neighbours = std::sync::Arc::new(tracepanel_server::neighbors::Asking::except_store(&bff));
+    let server = Server::new(bff.clone(), false).with_neighbours(neighbours);
+    let id = chain_id(1);
+    let (api1, api2) = (chain_id(2), chain_id(3));
+
+    let (trace, _) = tool(&server, "get_trace", json!({"id": id})).await;
+    let (logs, _) = tool(&server, "search_logs", json!({"trace": id})).await;
+    let (calls, _) = tool(&server, "list_calls", json!({"trace": id})).await;
+    let (profile, _) = tool(&server, "get_profile", json!({"id": id, "top": 1})).await;
+    let (compared, _) = tool(
+        &server,
+        "compare_traces",
+        json!({"before": id, "after": id}),
+    )
+    .await;
+    let alone = Server::new(bff.clone(), false);
+    let (unfollowed, _) = tool(&alone, "list_calls", json!({"trace": id})).await;
+    let reader = tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&bff));
+    let asking = tracepanel_server::neighbors::Asking::except_store(&bff);
+    let remote = |owner: &str| tracepanel_store_local::Neighbours::served(&asking, &reader, owner);
+    let shared = tracepanel_server::snapshot_data(&reader, &id, false, &remote)
+        .unwrap()
+        .unwrap();
+    let kept = tracepanel_server::snapshot_data(&reader, &id, true, &remote)
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        trace.contains(&format!(
+            "chain: 2 traces down its calls (library-api); logs → search_logs trace:{id}
+in project library-api, from its agent: 2 traces
+  {api1}  http GET /authors/1 · 1 ms · 1 SQL (0.1 ms) → {console}#/t/{api1}
+  {api2}  http GET /authors/2 · 1 ms · 1 SQL (0.1 ms) → {console}#/t/{api2}
+profiled down its calls: 1 trace (library-api) → get_profile id:{id}
+their warnings and worse (1):
+  +0.2 ms error library-api app.db: no author 1"
+        )),
+        "{trace}"
+    );
+    assert!(!trace.contains("not traced"), "{trace}");
+    assert!(!trace.contains("didn't answer"), "{trace}");
+
+    assert!(
+        profile.contains(&format!(
+            "library-api · http GET /authors/1 · 1 ms · 1 SQL (0.1 ms) · {api1} · in its project's console: {console}#/t/{api1}?tab=profile\nCPU profile:"
+        )),
+        "{profile}"
+    );
+    assert!(
+        compared.contains(&format!(
+            "those down their chain of calls → get_profile id:{id}"
+        )),
+        "{compared}"
+    );
+
+    assert_eq!(
+        logs,
+        format!(
+            "logs of {id} and its chain (4 records in 3 traces):
+error 1 · warning 1 · info 2 · by app: library-api 2 · library-bff 2
+first error: +0.2 ms error library-api app.db: no author 1
++0.0 ms info library-bff yoga: query Books
++0.1 ms warning library-bff resolvers: slow author
++0.2 ms error library-api app.db: no author 1
++0.5 ms info library-api app.db: author 2"
+        )
+    );
+
+    assert_eq!(
+        calls,
+        format!(
+            "sql calls of {id} and its chain: 2 calls · 0.2 ms · 0.2 ms on the clock · slowest 0.1 ms (library-api) · by app: library-api 2
+×2 in 2 traces · 0.2 ms · library-api default: SELECT author"
+        )
+    );
+    assert_eq!(unfollowed, format!("sql calls of {id}: none"));
+
+    // Values as the MCP server's own rule says, for the other project's traces too.
+    assert!(!shared.to_string().contains("secret-author"));
+    assert!(kept.to_string().contains("secret-author"));
+    assert_eq!(shared["traces"][&api1]["id"], api1.as_str());
+
+    // A neighbour gone (its port closed, its entry left) is dropped; one that takes the connection and says nothing
+    // is said, and left out of the next answer without waiting again.
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone_console = format!("http://{}/", gone.local_addr().unwrap());
+    drop(gone);
+    let hung = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hung_console = format!("http://{}/", hung.local_addr().unwrap());
+    std::fs::remove_file(registry.join("api.json")).unwrap();
+    register(
+        &registry,
+        "gone",
+        &base.join("orders").join(".tracepanel"),
+        &gone_console,
+        &token,
+    );
+    register(
+        &registry,
+        "hung",
+        &base.join("billing").join(".tracepanel"),
+        &hung_console,
+        &token,
+    );
+    let neighbours = std::sync::Arc::new(tracepanel_server::neighbors::Asking::except_store(&bff));
+    let server = Server::new(bff.clone(), false).with_neighbours(neighbours);
+
+    let asked = std::time::Instant::now();
+    let (first, _) = tool(&server, "get_trace", json!({"id": id})).await;
+    let first_took = asked.elapsed();
+    let asked = std::time::Instant::now();
+    let (second, _) = tool(&server, "search_logs", json!({"trace": id})).await;
+    let second_took = asked.elapsed();
+
+    let note = format!(
+        "note: the agent of billing ({hung_console}) didn't answer in time: its traces down the chain are left out"
+    );
+    assert!(first.ends_with(&format!("\n{note}")), "{first}");
+    assert!(!first.contains("orders"), "{first}");
+    assert!(
+        first_took < std::time::Duration::from_secs(2),
+        "{first_took:?}"
+    );
+    assert_eq!(
+        second,
+        format!(
+            "logs of {id} (2 records in 1 trace):
+warning 1 · info 1 · by app: library-bff 2
++0.0 ms info library-bff yoga: query Books
++0.1 ms warning library-bff resolvers: slow author
+{note}"
+        )
+    );
+    assert!(
+        second_took < std::time::Duration::from_millis(300),
+        "{second_took:?}"
+    );
+    assert!(!registry.join("gone.json").exists());
+    drop(hung);
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// `/mcp` served as the console serves it, on a free port of this machine: its URL.

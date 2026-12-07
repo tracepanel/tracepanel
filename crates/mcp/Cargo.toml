@@ -27,8 +27,9 @@ tokio = { workspace = true, features = ["rt"] }
 tower = { version = "0.5.3", features = ["util"] }
 tokio.workspace = true
 regex.workspace = true
-# report's snapshot files, as the binary writes them.
+# report's snapshot files, as the binary writes them; another project's agent, for the chain across agents.
 tracepanel-server.workspace = true
+axum = "0.8"
 # To unpack a snapshot file's parts.
 base64 = "0.23"
 flate2 = "1.1"

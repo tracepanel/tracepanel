@@ -1,18 +1,26 @@
 //! The agents of other projects on this machine: a call one project's app makes to another's is served by a trace in
 //! the other project's store, which this agent can't read. Each agent with a console says where it is in the user's
 //! cache (`agents/<pid>.json`: its store, its console, a token), and asks the others which of their traces served a
-//! call of its own, by the W3C ids the call carried. A neighbour answers that only with its token: no page in a
+//! call of its own, by the W3C ids the call carried. The MCP server asks them the same way (`Asking`), with or without
+//! an agent of its own project running. A neighbour answers that only with its token: no page in a
 //! browser and no other user of the machine can read the registry, so none can ask.
 
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tracepanel_store_local::{Reader, Served, ServedCalls};
 
 /// The file in a store's directory that says where its agent takes OTLP/HTTP (`http://HOST:PORT`), while it does.
 pub const OTLP_FILE: &str = "otlp.addr";
 
-/// How long a neighbour has to answer: the console's relations wait for it.
+/// How long a neighbour has to answer: the console's relations and the MCP server's answers wait for it.
 const ASK_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// How long a neighbour that didn't answer in time is left out before it is asked again: a hung agent slows one
+/// answer, not each.
+const SILENT_FOR: Duration = Duration::from_secs(10);
 
 /// This agent's entry in the registry, removed when it goes.
 pub struct Registration {
@@ -82,6 +90,11 @@ pub fn register(dir: &Path, console: &str, token: &str) -> std::io::Result<Regis
 
 /// The other agents registered; one whose console doesn't answer has gone (killed, its entry left) and is dropped.
 pub fn neighbours(own_console: &str) -> Vec<Neighbour> {
+    registered(&|neighbour| neighbour.console == own_console)
+}
+
+/// The agents registered but those `own` says are this one; one whose console doesn't answer has gone and is dropped.
+fn registered(own: &dyn Fn(&Neighbour) -> bool) -> Vec<Neighbour> {
     let Some(registry) = registry() else {
         return Vec::new();
     };
@@ -104,7 +117,7 @@ pub fn neighbours(own_console: &str) -> Vec<Neighbour> {
                 console: value["console"].as_str()?.to_owned(),
                 token: value["token"].as_str()?.to_owned(),
             };
-            if neighbour.console == own_console {
+            if own(&neighbour) {
                 return None;
             }
             if !answers(&neighbour.console) {
@@ -124,8 +137,16 @@ fn answers(console: &str) -> bool {
         .is_ok_and(|address| std::net::TcpStream::connect_timeout(&address, ASK_TIMEOUT).is_ok())
 }
 
+/// A neighbour that didn't answer in time (or answered something else than a trace or none).
+#[derive(Debug)]
+pub struct NoAnswer;
+
 /// The trace of `neighbour` that served the call with these W3C ids, with where its console is; none if it has none.
-pub fn ask(neighbour: &Neighbour, w3c_trace: &str, w3c_span: &str) -> Option<Value> {
+pub fn ask(
+    neighbour: &Neighbour,
+    w3c_trace: &str,
+    w3c_span: &str,
+) -> Result<Option<Value>, NoAnswer> {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(ASK_TIMEOUT))
         .http_status_as_error(false)
@@ -139,14 +160,161 @@ pub fn ask(neighbour: &Neighbour, w3c_trace: &str, w3c_span: &str) -> Option<Val
         .get(&url)
         .header("x-tracepanel-token", &neighbour.token)
         .call()
-        .ok()?;
-    if response.status() != 200 {
-        return None;
+        .map_err(|_| NoAnswer)?;
+    match response.status().as_u16() {
+        200 => {}
+        404 => return Ok(None),
+        _ => return Err(NoAnswer),
     }
-    let mut answer: Value = response.body_mut().read_json().ok()?;
+    let mut answer: Value = response.body_mut().read_json().map_err(|_| NoAnswer)?;
     answer["console"] = Value::from(neighbour.console.clone());
     answer["project"] = Value::from(project(&neighbour.dir));
-    Some(answer)
+    Ok(Some(answer))
+}
+
+/// Which registered agent is this one: by its console (an agent), or by its store (the MCP server, which may run
+/// with no agent of its own).
+enum Own {
+    Console(String),
+    Store(PathBuf),
+}
+
+/// A neighbour that didn't answer in time: its project, its console, when it last didn't and when it was last left
+/// out for it.
+struct Silent {
+    project: String,
+    console: String,
+    failed: Instant,
+    skipped: Option<Instant>,
+}
+
+/// Asks the other agents on this machine for the traces that served calls no trace here answered: the one way the
+/// console and the MCP server follow a chain of calls into another project. A neighbour that doesn't answer in time
+/// is left out for a while (`SILENT_FOR`), and said (`silent_since`).
+pub struct Asking {
+    own: Own,
+    silent: Mutex<HashMap<String, Silent>>,
+}
+
+impl Asking {
+    /// As the agent serving `console` asks.
+    pub fn except_console(console: &str) -> Self {
+        Self::new(Own::Console(console.to_owned()))
+    }
+
+    /// As a reader of the store in `dir` (`.tracepanel`) asks: the agent serving it, if any, isn't a neighbour.
+    pub fn except_store(dir: &Path) -> Self {
+        Self::new(Own::Store(canonical(dir)))
+    }
+
+    fn new(own: Own) -> Self {
+        Self {
+            own,
+            silent: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn is_own(&self, neighbour: &Neighbour) -> bool {
+        match &self.own {
+            Own::Console(console) => neighbour.console == *console,
+            Own::Store(dir) => canonical(Path::new(&neighbour.dir)) == *dir,
+        }
+    }
+
+    /// For each call (W3C trace id, W3C span id, the call's span id), the trace a neighbour has for it, as the
+    /// call tree lists it (`remote_calls`): its summary, `detail` (the whole trace), `span_id`, `project`, `console`.
+    pub fn answers(&self, calls: &[(String, String, String)]) -> Vec<Value> {
+        if calls.is_empty() {
+            return Vec::new();
+        }
+        let neighbours = registered(&|neighbour| self.is_own(neighbour));
+        calls
+            .iter()
+            .filter_map(|(w3c_trace, w3c_span, span)| {
+                neighbours.iter().find_map(|neighbour| {
+                    if self.left_out(neighbour) {
+                        return None;
+                    }
+                    match ask(neighbour, w3c_trace, w3c_span) {
+                        Ok(found) => {
+                            let mut found = found?;
+                            found["span_id"] = Value::from(span.clone());
+                            Some(found)
+                        }
+                        Err(NoAnswer) => {
+                            self.failed(neighbour);
+                            None
+                        }
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Whether `neighbour` didn't answer a moment ago: then it isn't asked, and is said again.
+    fn left_out(&self, neighbour: &Neighbour) -> bool {
+        let Ok(mut silent) = self.silent.lock() else {
+            return false;
+        };
+        match silent.get_mut(&neighbour.console) {
+            Some(entry) if entry.failed.elapsed() < SILENT_FOR => {
+                entry.skipped = Some(Instant::now());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn failed(&self, neighbour: &Neighbour) {
+        if let Ok(mut silent) = self.silent.lock() {
+            silent.insert(
+                neighbour.console.clone(),
+                Silent {
+                    project: project(&neighbour.dir),
+                    console: neighbour.console.clone(),
+                    failed: Instant::now(),
+                    skipped: None,
+                },
+            );
+        }
+    }
+}
+
+impl tracepanel_store_local::Neighbours for Asking {
+    fn served(&self, reader: &Reader, id: &str) -> ServedCalls {
+        let unanswered = reader.unanswered_calls(id)?;
+        Ok(self
+            .answers(&unanswered)
+            .into_iter()
+            .filter_map(|mut found| {
+                let doc = found.as_object_mut()?.remove("detail")?;
+                Some(Served {
+                    via: found["span_id"].as_str()?.to_owned(),
+                    doc,
+                    project: found["project"].as_str().unwrap_or_default().to_owned(),
+                    row: found,
+                })
+            })
+            .collect())
+    }
+
+    fn silent_since(&self, since: Instant) -> Vec<(String, String)> {
+        let Ok(silent) = self.silent.lock() else {
+            return Vec::new();
+        };
+        let mut said: Vec<(String, String)> = silent
+            .values()
+            .filter(|entry| entry.failed >= since || entry.skipped.is_some_and(|at| at >= since))
+            .map(|entry| (entry.project.clone(), entry.console.clone()))
+            .collect();
+        said.sort();
+        said
+    }
+}
+
+/// A store's directory as written in full, for two spellings of it to compare equal.
+fn canonical(dir: &Path) -> PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned())
 }
 
 /// Who holds the OTLP port this agent wanted.

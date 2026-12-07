@@ -24,6 +24,8 @@
 - MCP over Streamable HTTP at `/mcp` on the console's port, this machine
   only (`TRACEPANEL_MCP_REMOTE=1` and the agent's token for others).
   `mcp install --http` writes the URL. `?values=1` and `?apps=1` go in it.
+- MCP: answers follow a chain of calls into other projects on this machine
+  through their agents, as the console does, with their console links.
 
 ### Security
 

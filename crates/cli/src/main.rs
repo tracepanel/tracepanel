@@ -448,9 +448,13 @@ async fn main() -> ExitCode {
             apps,
         }) => {
             // stdout is the protocol's: nothing else is printed there.
+            // The other projects' agents on this machine, asked as the console asks them, whether or not an agent
+            // serves this store.
+            let neighbours = tracepanel_server::neighbors::Asking::except_store(&dir);
             let mut server = tracepanel_mcp::Server::new(dir, values)
                 .with_app_url(app_url)
-                .with_snapshot_file(tracepanel_server::snapshot_file);
+                .with_snapshot_file(tracepanel_server::snapshot_file)
+                .with_neighbours(std::sync::Arc::new(neighbours));
             if apps || apps_from_env(std::env::var(APPS_ENV).ok().as_deref()) {
                 server = server.with_apps(
                     tracepanel_server::snapshot_data,
@@ -803,6 +807,9 @@ async fn start_console(
     }
     let mcp = tracepanel_mcp::Server::new(dir.to_path_buf(), false)
         .with_snapshot_file(tracepanel_server::snapshot_file)
+        .with_neighbours(std::sync::Arc::new(
+            tracepanel_server::neighbors::Asking::except_console(&url),
+        ))
         .with_apps(
             tracepanel_server::snapshot_data,
             tracepanel_server::viewer_page,
