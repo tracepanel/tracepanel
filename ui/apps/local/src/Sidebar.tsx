@@ -54,6 +54,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useScrollFade } from "./fade";
+import { useMedia } from "./hooks";
 import { callsSection, type Section } from "./routes";
 import type { App } from "./scope";
 import { type ThemeChoice, useTheme } from "./theme";
@@ -927,19 +928,6 @@ const NARROW_KEY = "tracepanel:sidebar-collapsed-narrow";
 export const RAIL_WIDTH = "calc(4.25rem + 1px)";
 /** How long the column takes to open or close. */
 const COLLAPSE_MS = 200;
-
-/** Whether the window matches `query`, kept current as it resizes. */
-function useMedia(query: string): boolean {
-  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
-  useEffect(() => {
-    const list = window.matchMedia(query);
-    const change = () => setMatches(list.matches);
-    change();
-    list.addEventListener("change", change);
-    return () => list.removeEventListener("change", change);
-  }, [query]);
-  return matches;
-}
 
 /** The choice stored under `key`: collapsed, open, or none made yet. */
 function storedChoice(key: string): boolean | undefined {

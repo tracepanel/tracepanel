@@ -1073,7 +1073,7 @@ export function SearchBar(props: SearchBarProps) {
   const [open, setOpen] = useOpenMenu(section);
   const { parsed, chips } = box;
   return (
-    <div className="relative px-10 pt-5 pb-6">
+    <div className="relative px-10 max-sm:px-4 pt-5 pb-6">
       <div
         data-error={error ? "" : undefined}
         className={cn(

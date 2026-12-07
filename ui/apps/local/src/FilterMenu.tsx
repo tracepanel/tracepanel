@@ -181,7 +181,7 @@ function RowAction({ action }: { action: FilterAction }) {
       type="button"
       aria-label={action.title}
       title={action.title}
-      className="-my-1 ml-auto shrink-0 rounded px-1.5 py-0.5 text-sm text-muted-foreground opacity-0 group-hover:opacity-100 group-data-[selected=true]:opacity-100 hover:bg-background hover:text-foreground focus-visible:opacity-100"
+      className="-my-1 ml-auto shrink-0 rounded px-1.5 py-0.5 text-sm text-muted-foreground opacity-0 group-hover:opacity-100 [@media(hover:none)]:opacity-100 group-data-[selected=true]:opacity-100 hover:bg-background hover:text-foreground focus-visible:opacity-100"
       onClick={(event) => {
         event.stopPropagation();
         action.onClick();

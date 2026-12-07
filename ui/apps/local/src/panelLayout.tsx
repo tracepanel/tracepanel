@@ -26,6 +26,24 @@ export function useDock(): Dock {
   return dock;
 }
 
+/** A phone's width: the panel docked at the bottom spans it, too narrow for the details beside the rows. */
+const NARROW = "(max-width: 40rem)";
+
+/**
+ * Where the panel lays out as docked: at the bottom of a phone, as docked at the right (the rows, the details under
+ * them), which a phone's narrow strip has room for. `docked` is where the widget put it.
+ */
+export function useLaidOut(docked: Dock): Dock {
+  const [narrow, setNarrow] = useState(() => window.matchMedia(NARROW).matches);
+  useEffect(() => {
+    const query = window.matchMedia(NARROW);
+    const onChange = () => setNarrow(query.matches);
+    query.addEventListener("change", onChange);
+    return () => query.removeEventListener("change", onChange);
+  }, []);
+  return docked === "bottom" && narrow ? "right" : docked;
+}
+
 /** Wide enough for the request list beside the trace, as in the devtools Network tab. */
 const SPLIT_WIDTH = 900;
 

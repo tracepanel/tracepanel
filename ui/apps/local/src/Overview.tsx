@@ -92,7 +92,7 @@ export function OverviewSection({
   children: ReactNode;
 }) {
   return (
-    <section className="grid gap-4 pb-8" aria-label="Overview">
+    <section className="grid grid-cols-[minmax(0,1fr)] gap-4 pb-8" aria-label="Overview">
       <header>
         <OverviewHeading open={open} onToggle={onToggle} range={range}>
           {numbers}

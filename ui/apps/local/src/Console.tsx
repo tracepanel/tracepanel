@@ -250,7 +250,7 @@ export function Console({ route, source: everything }: { route: Route; source: D
           </header>
           <Dialog open={menu} onOpenChange={setMenu}>
             <DialogContent
-              className="top-0 left-0 h-full w-[17.5rem] max-w-[85vw] translate-x-0 translate-y-0 rounded-none border-0 border-r p-0 sm:max-w-[17.5rem]"
+              className="top-0 left-0 h-full w-[17.5rem] max-w-[85vw] translate-x-0 translate-y-0 rounded-none border-0 border-r p-0 sm:max-w-[17.5rem] phone:w-[17.5rem] phone:max-w-[85vw]"
               showCloseButton={false}
             >
               <DialogTitle className="sr-only">Menu</DialogTitle>

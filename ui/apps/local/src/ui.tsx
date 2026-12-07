@@ -145,7 +145,7 @@ export function PageHeader({
   actions?: ReactNode;
 }) {
   return (
-    <header className="flex min-w-0 items-center gap-4 px-10 pt-8">
+    <header className="flex min-w-0 items-center gap-4 px-10 max-sm:px-4 pt-8">
       <h1 className="shrink-0 text-3xl font-semibold tracking-tight light:text-[1.375rem] light:tracking-[-0.025em]">
         {title}
       </h1>
