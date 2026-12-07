@@ -10,6 +10,7 @@
 
 pub mod about;
 pub mod access;
+pub mod browsers;
 pub mod live;
 pub mod local;
 pub mod values;

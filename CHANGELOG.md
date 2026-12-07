@@ -27,6 +27,8 @@
 - Callers from other machines (an app in a container, the LAN) need the
   store's token, `agent.token` or `TRACEPANEL_AGENT_TOKEN`, for the trace
   intake, the console and OTLP. This machine needs none, as before.
+- The console refuses a `Host` another site may own (DNS rebinding) and
+  writes or EXPLAIN from other sites' pages, with a 403 that says why.
 
 ### Changed
 

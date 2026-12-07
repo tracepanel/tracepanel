@@ -15,6 +15,10 @@ use serde_json::json;
 use std::net::SocketAddr;
 use tracepanel_protocol::access::{Access, Refusal, same};
 
+/// Set on a request from another machine that sent the token: `check_browser` leaves its `Host` alone.
+#[derive(Clone, Copy)]
+pub struct WithToken;
+
 #[derive(Clone)]
 struct Guard {
     access: Access,
@@ -32,7 +36,7 @@ pub fn guarded(router: Router, access: Access, port: u16) -> Router {
     router.layer(axum::middleware::from_fn_with_state(guard, check))
 }
 
-async fn check(State(guard): State<Guard>, request: Request, next: Next) -> Response {
+async fn check(State(guard): State<Guard>, mut request: Request, next: Next) -> Response {
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -52,7 +56,12 @@ async fn check(State(guard): State<Guard>, request: Request, next: Next) -> Resp
     let headers = request.headers();
     let given = bearer(headers).or_else(|| cookie(headers, &guard.cookie));
     let refused = match guard.access.check(Some(peer), given) {
-        Ok(()) => return next.run(request).await,
+        Ok(()) => {
+            if !tracepanel_protocol::access::is_local(peer) {
+                request.extensions_mut().insert(WithToken);
+            }
+            return next.run(request).await;
+        }
         Err(refused) => refused,
     };
     if guard.access.first(peer, refused) {

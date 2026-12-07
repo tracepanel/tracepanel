@@ -23,7 +23,7 @@ use rust_embed::Embed;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tracepanel_protocol::{Activity, Batch, Sink, Thresholds};
+use tracepanel_protocol::{Activity, Batch, Sink, Thresholds, browsers};
 use tracepanel_store_local::{
     Chain, ReadError, Reader, Selection, Served, ServedCalls, call_summary, chain_issues,
     log_summary,
@@ -114,7 +114,9 @@ async fn local_pages(request: axum::extract::Request, next: axum::middleware::Ne
     let origin = request.headers().get(header::ORIGIN).cloned();
     let read = request.method() == Method::GET;
     let mut response = next.run(request).await;
-    if let Some(origin) = origin.filter(|origin| read && is_local(origin.to_str().unwrap_or(""))) {
+    if let Some(origin) =
+        origin.filter(|origin| read && browsers::local_origin(origin.to_str().unwrap_or("")))
+    {
         response
             .headers_mut()
             .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
@@ -123,23 +125,6 @@ async fn local_pages(request: axum::extract::Request, next: axum::middleware::Ne
             .append(header::VARY, HeaderValue::from_static("Origin"));
     }
     response
-}
-
-fn is_local(origin: &str) -> bool {
-    let Some(rest) = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-    else {
-        return false;
-    };
-    let host = rest.rsplit_once(':').map_or(rest, |(host, port)| {
-        if port.chars().all(|c| c.is_ascii_digit()) {
-            host
-        } else {
-            rest
-        }
-    });
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]") || host.ends_with(".localhost")
 }
 
 async fn touch(
@@ -151,21 +136,71 @@ async fn touch(
     next.run(request).await
 }
 
+/// Serves the console on `listener`. `names`: the host names it was told to serve on (`--serve NAME:PORT`), which a
+/// browser may send as `Host` besides those of this machine (`tracepanel_protocol::browsers`).
 pub async fn serve_on(
     listener: tokio::net::TcpListener,
     reader: Reader,
     activity: Activity,
     sink: Option<Sink>,
+    names: Vec<String>,
 ) -> std::io::Result<()> {
     let access = activity.access.clone();
     let app = match sink {
         Some(sink) => router(reader, activity).merge(ingest(sink)),
         None => router(reader, activity),
     };
-    // Other machines only with the token, the page's browser traces (`/api/ingest`) too.
+    // What browsers' pages may ask, then (outside it, first) other machines only with the token, the page's browser
+    // traces (`/api/ingest`) too. A caller the token let in skips the Host check: it names this machine as it
+    // reaches it.
+    let app = browsers_only(app, names);
     let app = access::guarded(app, access, listener.local_addr()?.port());
     let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     axum::serve(listener, app).await
+}
+
+/// `router` refusing what DNS rebinding and other sites' pages send (`tracepanel_protocol::browsers`), with a 403
+/// that says why: JSON under `/api/`, text elsewhere.
+pub fn browsers_only(router: Router, names: Vec<String>) -> Router {
+    router.layer(axum::middleware::from_fn_with_state(
+        Arc::new(names),
+        check_browser,
+    ))
+}
+
+async fn check_browser(
+    State(names): State<Arc<Vec<String>>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if request.extensions().get::<access::WithToken>().is_some() {
+        return next.run(request).await;
+    }
+    let headers = request.headers();
+    let text = |name: &str| {
+        headers
+            .get(name)
+            .map(|value| value.to_str().unwrap_or("\u{0}"))
+    };
+    let path = request.uri().path();
+    let asked = browsers::Request {
+        method: request.method().as_str(),
+        path,
+        host: text("host"),
+        origin: text("origin"),
+        fetch_site: text("sec-fetch-site"),
+        content_type: text("content-type"),
+        via_app: headers.contains_key(VIA_APP),
+    };
+    let Err(refused) = browsers::check(&asked, &names) else {
+        return next.run(request).await;
+    };
+    let reason = refused.reason();
+    if path.starts_with("/api/") {
+        json_response(StatusCode::FORBIDDEN, json!({"error": reason}).to_string())
+    } else {
+        (StatusCode::FORBIDDEN, reason).into_response()
+    }
 }
 
 fn json_response(status: StatusCode, body: String) -> Response {
@@ -1265,7 +1300,8 @@ fn content_type(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_type, is_local};
+    use super::content_type;
+    use tracepanel_protocol::browsers::local_origin as is_local;
 
     #[test]
     fn text_files_name_their_charset() {

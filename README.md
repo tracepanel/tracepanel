@@ -331,6 +331,8 @@ agent sends nothing anywhere. By default the console and the OTLP intake
 listen on `127.0.0.1`, and the agent takes traces from this machine only.
 Where it listens on other addresses, other machines need its token (see
 [An app in a container](#an-app-in-a-container)).
+The console answers a `Host` of `localhost`, an IP address or the name
+given to `--serve`, and takes no writes from other sites' pages.
 Tracepanel masks values under names that look secret, such as passwords,
 tokens and keys.
 
