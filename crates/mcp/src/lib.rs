@@ -1,6 +1,7 @@
 //! The MCP server: what the project's traces say, for an AI coding agent (Claude Code, Cursor, Codex…), over stdio
-//! (`tracepanel-agent mcp`). It reads the store directly; `request` calls the app on this machine, `baseline_save`
-//! writes a baseline next to the store for `check`, and `report` writes its snapshot files next to it.
+//! (`tracepanel-agent mcp`) and over Streamable HTTP at `/mcp` on the console's port (`http`). It reads the store
+//! directly; `request` calls the app on this machine, `baseline_save` writes a baseline next to the store for `check`,
+//! and `report` writes its snapshot files next to it.
 //!
 //! The protocol is rmcp's, the official SDK: both its eras (stateless requests naming their version in `_meta`, and
 //! the earlier `initialize` handshake), discovery, caching hints. What is tracepanel's: the tools (`tools`) and how
@@ -10,6 +11,7 @@ mod apps;
 pub mod budgets;
 pub mod check;
 mod compact;
+pub mod http;
 mod links;
 mod profile;
 mod report;
@@ -50,7 +52,8 @@ const INSTRUCTIONS: &str = "Tracepanel records what the app does on each request
     trace; check after each fix. Once a change is verified, call report with the traces before and after and show \
     its Markdown to the user (for the PR or the chat): what changed, where in the code, console links and snapshot \
     files to attach. Answers end with a console link to what they name. Answers and snapshots leave out SQL \
-    parameters and variables' values unless the server was started with --values.";
+    parameters and variables' values unless the server was started with --values (over HTTP, its URL with \
+    ?values=1).";
 
 pub struct Server {
     reader: Reader,

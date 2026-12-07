@@ -702,7 +702,7 @@ mod tests {
             (1 + CALL_TRACES, 60 - CALL_TRACES, true)
         );
         assert_eq!(chain.members[1].id(), "API-BFF-call-0");
-        // No other agent asked: nothing was cut, the calls just aren't followed.
+        // No other agent asked: nothing was cut, the calls aren't followed.
         assert_eq!(
             (alone.members.len(), alone.left_out, alone.capped),
             (1, 0, false)
