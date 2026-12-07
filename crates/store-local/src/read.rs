@@ -437,6 +437,11 @@ pub(crate) fn issue_endpoints(db: &Connection, fingerprint: &str) -> rusqlite::R
         .collect())
 }
 
+/// The calls of trace `?1` that carried it on to another app no trace here answered.
+const UNANSWERED: &str = "WHERE o.trace_id = ?1 AND o.side = 'out' AND o.span_id IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM w3c i WHERE i.side = 'in' AND i.w3c_trace = o.w3c_trace
+                                             AND i.w3c_span = o.w3c_span)";
+
 impl Reader {
     /// Sent emails, newest first, with the request that sent them.
     pub fn list_mails(
@@ -1156,18 +1161,26 @@ impl Reader {
     }
 
     /// This trace's calls that carried it on to another app no trace here answered: (its W3C trace, the call's W3C
-    /// span, the call's span), for the agents of other projects to be asked.
+    /// span, the call's span), for the agents of other projects to be asked. The first `CALL_TRACES` of them, as a
+    /// chain takes the calls answered here; `unanswered_total` counts them all.
     pub fn unanswered_calls(&self, id: &str) -> rusqlite::Result<Vec<(String, String, String)>> {
         let db = self.connect()?;
-        let mut statement = db.prepare(
-            "SELECT o.w3c_trace, o.w3c_span, o.span_id FROM w3c o
-             WHERE o.trace_id = ?1 AND o.side = 'out' AND o.span_id IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM w3c i WHERE i.side = 'in' AND i.w3c_trace = o.w3c_trace
-                                                     AND i.w3c_span = o.w3c_span)
-             LIMIT 20",
-        )?;
+        let mut statement = db.prepare(&format!(
+            "SELECT o.w3c_trace, o.w3c_span, o.span_id FROM w3c o {UNANSWERED} ORDER BY o.rowid LIMIT {CALL_TRACES}"
+        ))?;
         let rows = statement.query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect()
+    }
+
+    /// How many of this trace's calls `unanswered_calls` would give without its limit.
+    pub fn unanswered_total(&self, id: &str) -> rusqlite::Result<usize> {
+        let db = self.connect()?;
+        let total: i64 = db.query_row(
+            &format!("SELECT COUNT(*) FROM w3c o {UNANSWERED}"),
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(total).unwrap_or_default())
     }
 
     pub fn list_traces(&self, ids: &[String], limit: i64) -> rusqlite::Result<Vec<Value>> {

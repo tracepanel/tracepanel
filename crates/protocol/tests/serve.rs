@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tracepanel_protocol::{Activity, Batch, Listener, PROTOCOL, serve};
+use tracepanel_protocol::access::Access;
+use tracepanel_protocol::{Activity, Batch, Listener, PROTOCOL, connection, serve};
 
 /// An agent on a free TCP port; what its sink receives.
 async fn agent() -> (String, Arc<Mutex<Vec<Batch>>>, Activity) {
@@ -394,4 +395,112 @@ async fn a_request_that_names_no_service_goes_to_the_one_app_that_can() {
     send(&mut stream, reply.to_string().as_bytes()).await;
 
     assert_eq!(asked.await.unwrap().unwrap()["rows"], serde_json::json!([]));
+}
+
+/// An SDK's connection from `peer`, to an agent that takes other machines' with `token`: the agent's answer to the
+/// hello, and what reached its sink after one frame.
+async fn from(
+    peer: &str,
+    token: Option<&str>,
+    hello: serde_json::Value,
+) -> (serde_json::Value, usize) {
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let mut activity = Activity::default();
+    activity.access = token.map(Access::with_token).unwrap_or_default();
+    let sink = {
+        let received = received.clone();
+        Arc::new(move |batch: Batch| received.lock().unwrap().push(batch))
+    };
+    let (sdk, agent) = tokio::io::duplex(1 << 16);
+    tokio::spawn(connection(
+        agent,
+        Some(peer.parse().unwrap()),
+        sink,
+        activity,
+    ));
+    let mut sdk = BufReader::new(sdk);
+    sdk.get_mut()
+        .write_all(format!("{hello}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    sdk.read_line(&mut line).await.unwrap();
+    let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let frame = b"[]";
+    // Refused, the agent has hung up: what's sent after is lost.
+    let _ = sdk.get_mut().write_all(&2u32.to_be_bytes()).await;
+    let _ = sdk.get_mut().write_all(frame).await;
+    let _ = sdk.get_mut().shutdown().await;
+    let mut rest = Vec::new();
+    let _ = sdk.read_to_end(&mut rest).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let count = received.lock().unwrap().len();
+    (answer, count)
+}
+
+#[tokio::test]
+async fn another_machine_without_the_token_is_refused_with_what_to_set() {
+    let hello = serde_json::json!({"protocol": PROTOCOL, "service": "shop"});
+
+    assert_eq!(
+        from("172.17.0.5", Some("the-token"), hello.clone()).await,
+        (
+            serde_json::json!({
+                "ok": false,
+                "error": "this agent takes calls from other machines only with its token: set TRACEPANEL_AGENT_TOKEN \
+                          in the app's environment to the token in agent.token in the agent's store directory",
+            }),
+            0
+        )
+    );
+
+    let wrong = serde_json::json!({"protocol": PROTOCOL, "token": "not-the-token"});
+    assert_eq!(
+        from("172.17.0.5", Some("the-token"), wrong).await,
+        (
+            serde_json::json!({
+                "ok": false,
+                "error": "the token (TRACEPANEL_AGENT_TOKEN) is not this agent's: use the one in agent.token in the \
+                          agent's store directory",
+            }),
+            0
+        )
+    );
+
+    // An agent with no token (it listens for this machine only) refuses every other machine.
+    let with_token = serde_json::json!({"protocol": PROTOCOL, "token": "the-token"});
+    assert_eq!(
+        from("192.168.1.20", None, with_token).await,
+        (
+            serde_json::json!({"ok": false, "error": "this agent takes calls from this machine only"}),
+            0
+        )
+    );
+}
+
+#[tokio::test]
+async fn another_machine_with_the_token_sends_traces() {
+    let hello = serde_json::json!({"protocol": PROTOCOL, "token": "the-token"});
+
+    assert_eq!(
+        from("172.17.0.5", Some("the-token"), hello.clone()).await,
+        (serde_json::json!({"ok": true}), 1)
+    );
+    assert_eq!(
+        from("fd00::5", Some("the-token"), hello).await,
+        (serde_json::json!({"ok": true}), 1)
+    );
+}
+
+#[tokio::test]
+async fn this_machine_needs_no_token_as_before() {
+    // An SDK from before the token, on loopback, to an agent that takes other machines' with one.
+    let hello = serde_json::json!({"protocol": PROTOCOL, "max_traces": 50});
+    for peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+        assert_eq!(
+            from(peer, Some("the-token"), hello.clone()).await,
+            (serde_json::json!({"ok": true}), 1),
+            "{peer}"
+        );
+    }
 }

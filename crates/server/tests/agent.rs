@@ -65,7 +65,7 @@ async fn sessions_their_calls_and_their_report_files() {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("report.md"), "## Fix\n").unwrap();
     std::fs::write(folder.join("fix-after.html"), "<!doctype html>").unwrap();
-    std::fs::write(dir.join("mcp.token"), "secret").unwrap();
+    std::fs::write(dir.join("agent.token"), "secret").unwrap();
     let router = tracepanel_server::router(Reader::new(&path), Activity::default());
 
     let (status, _, listed) = get(&router, "/api/agent/sessions").await;
@@ -122,10 +122,10 @@ async fn sessions_their_calls_and_their_report_files() {
     );
     // Nothing of the store's directory but its reports: not the token, not a way up.
     for path in [
-        "mcp.token",
-        "reports/../mcp.token",
-        "reports/2026-12-06-fix/../../mcp.token",
-        "reports/..%2Fmcp.token",
+        "agent.token",
+        "reports/../agent.token",
+        "reports/2026-12-06-fix/../../agent.token",
+        "reports/..%2Fagent.token",
         "reports/2026-12-06-fix/missing.html",
     ] {
         let (status, ..) = get(&router, &format!("/api/agent/files/{path}")).await;

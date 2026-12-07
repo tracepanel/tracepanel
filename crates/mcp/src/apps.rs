@@ -15,7 +15,7 @@ use rmcp::model::{ClientCapabilities, ExtensionCapabilities, JsonObject};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use tracepanel_store_local::Reader;
+use tracepanel_store_local::{Reader, Remote};
 
 /// The extension's id, in the client's capabilities and the server's.
 pub(crate) const EXTENSION: &str = "io.modelcontextprotocol/ui";
@@ -32,9 +32,9 @@ const PART: usize = 200_000;
 /// How many snapshots are kept for the parts still to come.
 const KEPT: usize = 4;
 
-/// A trace's snapshot as JSON (`tracepanel_server::snapshot_data`): the store, the trace, with values, this agent's
-/// console. None when the trace isn't stored.
-pub type SnapshotData = fn(&Reader, &str, bool, Option<&str>) -> Result<Option<Value>, String>;
+/// A trace's snapshot as JSON (`tracepanel_server::snapshot_data`): the store, the trace, with values, the other
+/// projects' traces down its calls. None when the trace isn't stored.
+pub type SnapshotData = fn(&Reader, &str, bool, Remote) -> Result<Option<Value>, String>;
 
 /// The viewer's page (`tracepanel_server::viewer_page`).
 pub type ViewerPage = fn() -> Result<String, String>;
@@ -135,8 +135,8 @@ pub(crate) fn snapshot_part(server: &Server, apps: &Apps, args: &Value) -> Resul
     let json = match json {
         Some(json) => json,
         None => {
-            let console = server.console().0;
-            let snapshot = (apps.snapshot)(&server.reader, &id, server.values, console.as_deref())
+            let remote = |owner: &str| server.served(owner);
+            let snapshot = (apps.snapshot)(&server.reader, &id, server.values, &remote)
                 .map_err(Refusal)?
                 .ok_or_else(|| Refusal(format!("trace {id} is not stored")))?;
             let json = Arc::new(snapshot.to_string());

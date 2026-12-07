@@ -7,6 +7,10 @@
 //!
 //! `GET /tracepanel` says whose agent it is (`IDENTITY_PATH`): another project's agent that wants the same port asks
 //! there, to name the project that holds it.
+//!
+//! From another machine (an app in a container), an exporter sends the agent's token as `Authorization: Bearer`
+//! (`OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>`); this machine needs none (see
+//! `tracepanel_protocol::access`).
 
 pub mod assemble;
 pub mod json;
@@ -165,5 +169,73 @@ pub async fn serve(
     activity: Activity,
     project: String,
 ) -> std::io::Result<()> {
-    axum::serve(listener, router(sink, activity, project)).await
+    let access = activity.access.clone();
+    let app = guarded(router(sink, activity, project), access);
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+}
+
+/// `router` taking other machines' exports only with the token (`Authorization: Bearer`). A request whose peer isn't
+/// known (no `ConnectInfo`) counts as another machine's.
+pub fn guarded(router: Router, access: tracepanel_protocol::access::Access) -> Router {
+    router.layer(axum::middleware::from_fn_with_state(access, check))
+}
+
+async fn check(
+    State(access): State<tracepanel_protocol::access::Access>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map_or(std::net::Ipv4Addr::UNSPECIFIED.into(), |info| info.0.ip());
+    let given = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    match access.check(Some(peer), given) {
+        Ok(()) => next.run(request).await,
+        Err(refused) => {
+            if access.first(peer, refused) {
+                eprintln!(
+                    "tracepanel-agent: refused OTLP from {peer}: {}",
+                    refused.reason()
+                );
+            }
+            let status = if refused == tracepanel_protocol::access::Refusal::LocalOnly {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            // An exporter's own words: TRACEPANEL_AGENT_TOKEN is the SDKs', an exporter sends a header.
+            let how = "send it as Authorization: Bearer <token>, \
+                       OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>";
+            let text = match refused {
+                tracepanel_protocol::access::Refusal::LocalOnly => {
+                    "This agent takes OTLP from this machine only.".to_owned()
+                }
+                tracepanel_protocol::access::Refusal::NoToken => format!(
+                    "This agent takes OTLP from other machines only with its token, the one in agent.token in its \
+                     store directory: {how}."
+                ),
+                tracepanel_protocol::access::Refusal::WrongToken => format!(
+                    "The token sent is not this agent's: it takes the one in agent.token in its store directory \
+                     ({how})."
+                ),
+            };
+            let mut response = (status, text).into_response();
+            if status == StatusCode::UNAUTHORIZED {
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    header::HeaderValue::from_static("Bearer"),
+                );
+            }
+            response
+        }
+    }
 }
