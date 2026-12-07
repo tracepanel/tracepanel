@@ -61,7 +61,7 @@ export function bodyCell(density: Density): string {
 /** What the columns menu's own column takes, in rem: the header's last cell, empty in every row. */
 export const MENU_REM = 2.25;
 
-/** The narrowest a column gets, and what the column that takes the rest keeps at least. */
+/** The narrowest a column gets, and what the column that takes the rest keeps at least without a `min` of its own. */
 const MIN_WIDTH = 40;
 const MIN_REST = 160;
 /** The share of a narrow table's room the column that takes the rest keeps at least. */
@@ -281,7 +281,7 @@ function wantedWidth(columns: Columns, spec: ColumnSpec, rem: number, type: Head
  * of the room, so the name column stays and the other columns go instead.
  */
 function restMin(spec: ColumnSpec | undefined, rem: number, room = 0): number {
-  const least = Math.max(MIN_REST, (spec?.min ?? 0) * rem);
+  const least = spec?.min === undefined ? MIN_REST : spec.min * rem;
   return room > 0 ? Math.min(least, Math.round(room * REST_SHARE)) : least;
 }
 
@@ -293,8 +293,9 @@ const keepsWidth = (spec: ColumnSpec) => Boolean(spec.fixed || spec.num);
 
 /**
  * The shown columns that fit in `room`: while they don't, the ones that may be left out go, the highest `drop`
- * first; on a screen narrower still (a phone), the others too, from the end, but never the column that takes the
- * rest, a required one or one the reader showed. Before the table is measured, all of them.
+ * first; on a screen narrower still (a phone), the others too, from the end. Anywhere else the others go only when
+ * the table can't hold them even narrowed, the column that takes the rest at its least: it never gets less. Never
+ * the column that takes the rest, a required one or one the reader showed. Before the table is measured, all of them.
  */
 function fitting<S extends ColumnSpec>(
   columns: Columns,
@@ -312,9 +313,21 @@ function fitting<S extends ColumnSpec>(
     .reverse();
   let kept = [...shown];
   const wanted = () => kept.reduce((total, spec) => total + wantedWidth(columns, spec, rem, type, room), 0);
-  // The ones without a `drop` go on a phone only (as `phone:` in theme.css): elsewhere a narrow box keeps them.
+  // The ones without a `drop` go before any column is narrowed on a phone only (as `phone:` in theme.css).
   for (const spec of [...droppable, ...(onPhone() ? last : [])]) {
     if (wanted() <= room) break;
+    kept = kept.filter((each) => each !== spec);
+  }
+  // Narrowed as far as they go, and still no room for the rest's least: the next from the end goes, at any width.
+  const needed = () => {
+    const widths = fitWidths(columns, kept, room, rem, type);
+    const rest = kept.find((spec) => spec.width === undefined);
+    const taken = [...widths.values()].reduce((total, width) => total + width, 0);
+    return taken + (rest ? restMin(rest, rem, room) : 0);
+  };
+  for (const spec of last) {
+    if (!kept.includes(spec)) continue;
+    if (needed() <= room) break;
     kept = kept.filter((each) => each !== spec);
   }
   return kept;

@@ -476,3 +476,28 @@ test("a narrow window that isn't a phone's keeps a list's columns without a `dro
   await expect(header(page, "Errors")).toBeVisible();
   await expect(header(page, "Last")).toBeVisible();
 });
+
+// The column that takes the rest keeps its least (160 px) at every width: when the others don't fit even narrowed,
+// the last ones go, those without a `drop` too, on a desktop as on a phone.
+const NAMED: [url: string, name: string][] = [
+  ["/#/services", "Service"],
+  ["/#/endpoints", "Trace"],
+  ["/#/tasks?view=overview", "Task"],
+];
+
+for (const width of [700, 800]) {
+  test(`at ${width} px a list's main column keeps its least width, the last columns go instead`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    for (const [url, name] of NAMED) {
+      await open(page, url);
+      const table = main(page).getByRole("table").first();
+      const overflow = await table.evaluate((element) => {
+        const box = element.closest("[data-slot=table-container]");
+        return box ? element.scrollWidth - box.clientWidth : 0;
+      });
+
+      expect(await widthOf(header(page, name)), `${url} ${name}`).toBeGreaterThanOrEqual(159);
+      expect(overflow, `${url} overflows`).toBeLessThanOrEqual(1);
+    }
+  });
+}
