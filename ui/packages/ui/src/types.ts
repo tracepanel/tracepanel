@@ -88,6 +88,12 @@ export type App = Schemas["App"];
 export type AppVersion = Schemas["AppVersion"];
 export type SearchSpec = Schemas["SearchSpec"];
 export type User = Schemas["User"];
+/** An AI coding agent's session through the MCP server (GET /agent/sessions), and one with its calls. */
+export type AgentSession = Schemas["AgentSession"];
+export type AgentCall = Schemas["AgentCall"];
+export type AgentSessionDetail = Schemas["AgentSessionDetail"];
+/** What an agent said of a trace (annotate, a report's summary): its related `notes`. */
+export type Note = Schemas["Note"];
 export type SearchResource = keyof SearchSpec;
 
 /** One page of a cursor-paged list (traces, logs, mails): pass `next` as `before` for the following page. */

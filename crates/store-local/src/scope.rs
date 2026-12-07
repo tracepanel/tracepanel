@@ -95,6 +95,9 @@ impl Member {
 pub struct Chain {
     pub members: Vec<Member>,
     pub capped: bool,
+    /// The calls down the chain whose traces a limit left out (`CALL_TRACES` of one trace, `CHAIN_TRACES` in all):
+    /// the chain holds the first `members.len() - 1` of `members.len() - 1 + left_out`.
+    pub left_out: usize,
 }
 
 /// Another project's trace for a call of a trace no trace here answered.
@@ -110,9 +113,18 @@ pub struct Served {
     pub row: Value,
 }
 
-/// Other projects' traces for the calls of a trace no trace here answered. Only the console asks other agents;
-/// elsewhere none.
+/// Other projects' traces for the calls of a trace no trace here answered: their agents asked (`Neighbours`), or
+/// none (`no_remote`).
 pub type Remote<'a> = &'a dyn Fn(&str) -> ServedCalls;
+
+/// The agents of the other projects on this machine, as the console and the MCP server both ask them: which of their
+/// traces served the calls of a trace no trace here answered.
+pub trait Neighbours: Send + Sync {
+    /// Their traces for the calls of trace `id` that no trace here answered (what a `Remote` answers).
+    fn served(&self, reader: &Reader, id: &str) -> ServedCalls;
+    /// The projects whose agent was to be asked since `since` and didn't answer in time, with their consoles.
+    fn silent_since(&self, since: std::time::Instant) -> Vec<(String, String)>;
+}
 
 /// What `Remote` answers: a failed read of the store fails the chain, it doesn't look like no calls.
 pub type ServedCalls = rusqlite::Result<Vec<Served>>;
@@ -326,6 +338,7 @@ impl Reader {
                 row: None,
             }],
             capped: false,
+            left_out: 0,
         };
         if !whole {
             return Ok(Some(chain));
@@ -342,7 +355,9 @@ impl Reader {
             }
             let (level, owner) = (member.level + 1, member.id().to_owned());
             let mut found: Vec<Found> = Vec::new();
-            for (child, via) in self.served_calls(&owner)?.into_iter().take(CALL_TRACES) {
+            let calls = self.served_calls(&owner)?;
+            let mut left_out = calls.len().saturating_sub(CALL_TRACES);
+            for (child, via) in calls.into_iter().take(CALL_TRACES) {
                 if seen.contains(&child) {
                     continue;
                 }
@@ -350,7 +365,12 @@ impl Reader {
                     found.push((via, doc, None));
                 }
             }
-            for served in remote(&owner)? {
+            let served = remote(&owner)?;
+            if !served.is_empty() {
+                // The other agents were asked for the first CALL_TRACES calls (`unanswered_calls`): the rest count.
+                left_out += self.unanswered_total(&owner)?.saturating_sub(CALL_TRACES);
+            }
+            for served in served {
                 found.push((served.via, served.doc, Some((served.project, served.row))));
             }
             for (via, doc, remote) in found {
@@ -359,8 +379,8 @@ impl Reader {
                     continue;
                 }
                 if chain.members.len() >= CHAIN_TRACES {
-                    chain.capped = true;
-                    break;
+                    left_out += 1;
+                    continue;
                 }
                 let shift = chain.members[at]
                     .span(&via)
@@ -375,6 +395,8 @@ impl Reader {
                     row: remote.map(|(_, row)| row),
                 });
             }
+            chain.left_out += left_out;
+            chain.capped |= left_out > 0;
         }
         Ok(Some(chain))
     }

@@ -143,6 +143,7 @@ export async function openApp(
   ].join("");
   const recording = `<script>${viewId}${RECORDING}</script>`;
   const html = `<!doctype html><html><head>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     ${options.recording === true ? recording : ""}
     <script src="/widget.min.js" data-tracepanel-api="/" ${tag}></script>
     ${options.recording === "after widget" ? recording : ""}

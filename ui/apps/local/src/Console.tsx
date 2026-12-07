@@ -3,6 +3,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@tracepan
 import { cn } from "@tracepanel/ui/lib/utils";
 import { MenuIcon, SearchIcon } from "lucide-react";
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { AgentPage, SessionPage } from "./AgentPage";
 import { AppPage } from "./AppPage";
 import { ClearDialog } from "./ClearDialog";
 import { DataPage } from "./DataPage";
@@ -38,9 +39,12 @@ function sectionOf(route: Route): Section | null {
   return route.name;
 }
 
-/** The pages that are no section of their own: home (it opens on HTTP), an app's page (under Services). */
-type OwnPage = Extract<Route, { name: "home" | "app" }>;
-const OWN_PAGES: Record<OwnPage["name"], Section | null> = { home: null, app: "services" };
+/**
+ * The pages that are no section of their own: home (it opens on HTTP), an app's page (under Services), an agent's
+ * session (under Agent).
+ */
+type OwnPage = Extract<Route, { name: "home" | "app" | "session" }>;
+const OWN_PAGES: Record<OwnPage["name"], Section | null> = { home: null, app: "services", session: "agent" };
 
 function isOwnPage(route: Route): route is OwnPage {
   return route.name in OWN_PAGES;
@@ -178,6 +182,11 @@ export function Console({ route, source: everything }: { route: Route; source: D
     );
   else if (isDetail(route)) {
     page = <DetailPage key={detailKey(route, service)} route={route} source={source} everything={everything} />;
+  } else if (route.name === "session") {
+    // An agent's session is the project's, whichever app the console is narrowed to.
+    page = <SessionPage key={route.id} id={route.id} source={everything} />;
+  } else if (route.name === "agent") {
+    page = <AgentPage source={everything} />;
   } else if (route.name !== "home" && isEntry(route.name)) {
     page = (
       <EntryPage
@@ -241,7 +250,7 @@ export function Console({ route, source: everything }: { route: Route; source: D
           </header>
           <Dialog open={menu} onOpenChange={setMenu}>
             <DialogContent
-              className="top-0 left-0 h-full w-[17.5rem] max-w-[85vw] translate-x-0 translate-y-0 rounded-none border-0 border-r p-0 sm:max-w-[17.5rem]"
+              className="top-0 left-0 h-full w-[17.5rem] max-w-[85vw] translate-x-0 translate-y-0 rounded-none border-0 border-r p-0 sm:max-w-[17.5rem] phone:w-[17.5rem] phone:max-w-[85vw]"
               showCloseButton={false}
             >
               <DialogTitle className="sr-only">Menu</DialogTitle>

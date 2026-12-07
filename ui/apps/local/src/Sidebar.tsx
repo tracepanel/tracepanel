@@ -17,6 +17,7 @@ import {
   AppWindowIcon,
   ArrowLeftRightIcon,
   ArrowUpRightIcon,
+  BotIcon,
   BracesIcon,
   BugIcon,
   CableIcon,
@@ -53,6 +54,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useScrollFade } from "./fade";
+import { useMedia } from "./hooks";
 import { callsSection, type Section } from "./routes";
 import type { App } from "./scope";
 import { type ThemeChoice, useTheme } from "./theme";
@@ -71,6 +73,11 @@ export interface NavItem {
  * has ended yet, has: its Now).
  */
 const NAV_GROUPS: { title: string | null; items: NavItem[] }[] = [
+  {
+    // First, on its own: what the AI coding agent did, step by step, for the developer to see.
+    title: null,
+    items: [{ section: "agent", label: "Agent", icon: BotIcon }],
+  },
   {
     title: "Entry points",
     // In the order work comes in: the user's pages in the browser, the requests they make, what those start.
@@ -135,7 +142,7 @@ function SidebarNav({ rail, groupProps }: { rail: boolean; groupProps: Omit<NavG
         )}
       >
         {LISTED.map((group, index) => (
-          <NavGroup key={group.title} group={group} index={index} {...groupProps} />
+          <NavGroup key={group.title ?? "first"} group={group} index={index} {...groupProps} />
         ))}
       </div>
       <div className={cn("grid", edges(rail))}>
@@ -921,19 +928,6 @@ const NARROW_KEY = "tracepanel:sidebar-collapsed-narrow";
 export const RAIL_WIDTH = "calc(4.25rem + 1px)";
 /** How long the column takes to open or close. */
 const COLLAPSE_MS = 200;
-
-/** Whether the window matches `query`, kept current as it resizes. */
-function useMedia(query: string): boolean {
-  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
-  useEffect(() => {
-    const list = window.matchMedia(query);
-    const change = () => setMatches(list.matches);
-    change();
-    list.addEventListener("change", change);
-    return () => list.removeEventListener("change", change);
-  }, [query]);
-  return matches;
-}
 
 /** The choice stored under `key`: collapsed, open, or none made yet. */
 function storedChoice(key: string): boolean | undefined {

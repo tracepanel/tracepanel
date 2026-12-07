@@ -17,7 +17,7 @@ const VERSIONS: [&str; 5] = [
     "2025-11-25",
     "2026-07-28",
 ];
-const TOOLS: [&str; 15] = [
+const TOOLS: [&str; 16] = [
     "find_traces",
     "get_trace",
     "get_profile",
@@ -33,6 +33,7 @@ const TOOLS: [&str; 15] = [
     "check",
     "baseline_save",
     "report",
+    "annotate",
 ];
 
 fn example(name: &str) -> Value {
@@ -113,12 +114,28 @@ impl Client {
 
 /// The server's replies to `messages`: a request waits for its reply, a notification for none.
 async fn exchange(server: &Server, messages: &[Value]) -> Vec<Value> {
+    exchange_lines(server, messages)
+        .await
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// The replies to `messages` as the server wrote them, a line each.
+async fn exchange_lines(server: &Server, messages: &[Value]) -> Vec<String> {
     let mut client = Client::start(server.clone());
     let mut replies = Vec::new();
     for message in messages {
         client.send(&message.to_string()).await;
         if message.get("id").is_some() {
-            replies.push(client.reply().await);
+            replies.push(
+                client
+                    .output
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .expect("the server hung up"),
+            );
         }
     }
     replies
@@ -336,8 +353,8 @@ async fn every_tool_says_what_it_changes_and_takes() {
             "baseline_save" => json!({
                 "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false,
             }),
-            // A new folder of files under .tracepanel/reports each time.
-            "report" => json!({
+            // A new folder of files under .tracepanel/reports each time; a note in the store each time.
+            "report" | "annotate" => json!({
                 "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false,
             }),
             _ => json!({"readOnlyHint": true, "openWorldHint": false}),
@@ -729,9 +746,9 @@ async fn mistakes_come_back_for_the_model_to_correct() {
     assert_eq!(
         tool(&server, "find_traces", json!({"query": "colour:red"})).await,
         (
-            "Unknown filter 'colour'. Use one of: cache, call, call_duration, db, duration, group, has, kind, method, name, \
-             operation, path, peer, queries, queue, route, service, since, span, state, status, system, task, trace, until, \
-             user, view"
+            "Unknown filter 'colour'. Use one of: by, cache, call, call_duration, db, duration, group, has, kind, method, \
+             name, operation, path, peer, queries, queue, route, service, session, since, span, state, status, system, \
+             task, trace, until, user, view"
                 .to_owned(),
             true
         )
@@ -844,6 +861,17 @@ list_calls: console: http://127.0.0.1:8765/#/calls/sql?q=op%3Aselect
 list_calls: console: http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=sql
 search_logs: console: http://127.0.0.1:8765/#/logs?q=level%3E%3Dwarning
 search_logs: console: http://127.0.0.1:8765/#/t/01M4GPC1ESW50X1ZHJJ3ZNP7VM?tab=logs"
+    );
+
+    // In the JSON too, for clients that show the model that, not the text.
+    let checked = tool_result(&server, "check", json!({"trace": N_PLUS_ONE})).await;
+    let link = "http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=issues";
+    assert_eq!(
+        (
+            &checked["structuredContent"]["console"],
+            &checked["structuredContent"]["endpoints"][0]["console_url"]
+        ),
+        (&json!(link), &json!(link))
     );
 }
 
@@ -1722,7 +1750,10 @@ async fn tool_result(server: &Server, name: &str, arguments: Value) -> Value {
 
 #[tokio::test]
 async fn compare_and_find_give_json_too() {
-    let server = Server::new(store("structured", &examples()), false);
+    let dir = store("structured", &examples());
+    // The console's links go into the JSON too: a client may show the model that, not the text.
+    std::fs::write(dir.join("console.addr"), "http://127.0.0.1:8765/\n").unwrap();
+    let server = Server::new(dir, false);
 
     let compared = tool_result(
         &server,
@@ -1741,9 +1772,15 @@ async fn compare_and_find_give_json_too() {
     assert_eq!(
         (&structured["before"], &structured["after"]),
         (
-            &json!({"id": N_PLUS_ONE, "duration_us": 27637, "sql": 151, "status": "ok", "issues": 3}),
-            &json!({"id": FIXED, "duration_us": 6032, "sql": 2, "status": "ok", "issues": 0}),
+            &json!({"id": N_PLUS_ONE, "duration_us": 27637, "sql": 151, "status": "ok", "issues": 3,
+                    "console_url": format!("http://127.0.0.1:8765/#/t/{N_PLUS_ONE}?tab=issues")}),
+            &json!({"id": FIXED, "duration_us": 6032, "sql": 2, "status": "ok", "issues": 0,
+                    "console_url": format!("http://127.0.0.1:8765/#/t/{FIXED}?tab=tree")}),
         )
+    );
+    assert_eq!(
+        structured["console"],
+        format!("http://127.0.0.1:8765/#/t/{FIXED}?tab=tree")
     );
     assert_eq!(
         structured["issues"]["fixed"][0],
@@ -1789,7 +1826,12 @@ async fn compare_and_find_give_json_too() {
             "id": ERROR, "kind": "http", "name": "GET /error/", "method": "GET", "path": "/error/",
             "route": "/error/", "status": "error", "http_status": 500, "duration_us": 29153, "sql": 1,
             "issue_kinds": ["error"], "start_us": "<start>",
+            "console_url": format!("http://127.0.0.1:8765/#/t/{ERROR}"),
         }])
+    );
+    assert_eq!(
+        found["structuredContent"]["console"],
+        "http://127.0.0.1:8765/#/traces?q=trace%3A01M4GPC3BF07PDY3T2QJEPN5YZ"
     );
 }
 
@@ -1859,6 +1901,14 @@ rules: the ones given; no errors and no new issues unless set false
     );
     assert_eq!(failed["isError"], false);
     assert_eq!(failed["structuredContent"]["verdict"], "FAIL");
+    // No console running: no links.
+    assert_eq!(
+        (
+            &failed["structuredContent"]["console"],
+            &failed["structuredContent"]["endpoints"][0]["console_url"]
+        ),
+        (&Value::Null, &Value::Null)
+    );
     assert_eq!(
         failed["structuredContent"]["endpoints"][0]["results"][4],
         json!({"rule": "sql_max", "status": "fail", "text": "sql 151 > 10 (rules)", "trace": N_PLUS_ONE})
@@ -1946,6 +1996,30 @@ rules: no errors, no new issues; budgets {} [budgets]; baseline {}
         )
     );
     assert_eq!(after["structuredContent"]["verdict"], "PASS");
+}
+
+#[tokio::test]
+async fn a_baseline_takes_each_endpoints_latest_traces() {
+    // GET / before its fix, then ten times after: the baseline is the code as it is now.
+    let mut docs = vec![example("python-django-n-plus-one.json")];
+    docs.extend((10..20).map(|at| fixed_root(&format!("01M4GPC1ESW50X1ZHJJ3ZNP7{at}"))));
+    let dir = project("baseline-latest", &[], &docs);
+    let server = Server::new(dir.clone(), false);
+
+    let (saved, _) = tool(&server, "baseline_save", json!({"query": "route:/"})).await;
+
+    assert_eq!(
+        saved,
+        format!(
+            "baseline saved to {}: 1 endpoint from 10 traces (each endpoint's latest 10: older ones may be of code \
+that has changed since)
+GET / · the latest 10 of 11 calls · p50 6 ms · 2 SQL per call · 0 issues
+
+check compares with it: slower than 2× its p50 (and by 50 ms), more SQL per call, issues it doesn't list. Save \
+it again to move it.",
+            dir.join("baseline.json").display()
+        )
+    );
 }
 
 #[tokio::test]
@@ -2343,12 +2417,12 @@ Show this to the user. Also in `<dir>/reports/<date>-fix-n-plus-1-in-the-post-li
             &json!("GET /: 151 → 2 SQL, 28 ms → 6 ms, 3 N+1 fixed"),
             &json!({
                 "id": N_PLUS_ONE, "duration_us": 27637, "sql": 151, "status": "ok", "http_status": 200, "issues": 3,
-                "link": "http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=issues",
+                "console_url": "http://127.0.0.1:8765/#/t/01M4GPC1BHG83SW8X460V23TM0?tab=issues",
             }),
             &json!({
                 "id": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "duration_us": 6032, "sql": 2, "status": "ok",
                 "http_status": 200, "issues": 0,
-                "link": "http://127.0.0.1:8765/#/t/01M4GPC1ESW50X1ZHJJ3ZNP7V3?tab=tree",
+                "console_url": "http://127.0.0.1:8765/#/t/01M4GPC1ESW50X1ZHJJ3ZNP7V3?tab=tree",
             }),
         )
     );
@@ -2472,7 +2546,7 @@ Show this to the user. Also in `<dir>/reports/<date>-get/report.md`."
     assert_eq!(
         (
             &result["structuredContent"]["summary"],
-            &result["structuredContent"]["after"]["link"],
+            &result["structuredContent"]["after"]["console_url"],
             result["structuredContent"]["issues"]["new"]
                 .as_array()
                 .unwrap()
@@ -2815,9 +2889,14 @@ async fn the_viewer_and_the_snapshots_it_asks_for() {
 
     // One part: the snapshot the console's Share makes, as JSON.
     let reader = tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&dir));
-    let mut snapshot = tracepanel_server::snapshot_data(&reader, N_PLUS_ONE, false, None)
-        .unwrap()
-        .unwrap();
+    let mut snapshot = tracepanel_server::snapshot_data(
+        &reader,
+        N_PLUS_ONE,
+        false,
+        &tracepanel_store_local::no_remote,
+    )
+    .unwrap()
+    .unwrap();
     let part = &replies[4]["result"];
     let mut sent: Value =
         serde_json::from_str(part["structuredContent"]["data"].as_str().unwrap()).unwrap();
@@ -2849,4 +2928,898 @@ async fn the_viewer_and_the_snapshots_it_asks_for() {
         replies[6]["result"],
         json!({"content": [{"type": "text", "text": "trace 01M4GPC1BHG83SW8X460V23TM9 is not stored"}], "isError": true})
     );
+}
+
+#[tokio::test]
+async fn annotate_leaves_a_note_on_the_trace() {
+    let dir = store("annotate", &examples());
+    let server = Server::new(dir.clone(), false);
+
+    let noted = tool(
+        &server,
+        "annotate",
+        json!({"trace": N_PLUS_ONE, "text": "N+1 removed with select_related(), commit abc123"}),
+    )
+    .await;
+    let missing = tool(
+        &server,
+        "annotate",
+        json!({"trace": "NOPE", "text": "lost"}),
+    )
+    .await;
+    let long = tool(
+        &server,
+        "annotate",
+        json!({"trace": N_PLUS_ONE, "text": "x".repeat(501)}),
+    )
+    .await;
+    let mut notes = tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&dir))
+        .related(N_PLUS_ONE)
+        .unwrap()["notes"]
+        .clone();
+    notes[0]["time"] = json!("<time>");
+    notes[0]["session_id"] = json!("<session>");
+
+    assert_eq!(
+        noted,
+        (
+            "Noted on 01M4GPC1BHG83SW8X460V23TM0  GET / → 200 · 28 ms · 151 SQL (3 ms) · view blog.views.post_list:
+  N+1 removed with select_related(), commit abc123
+The console and the panel show it on the trace."
+                .to_owned(),
+            false
+        )
+    );
+    assert_eq!(
+        missing,
+        (
+            "No trace NOPE: find_traces lists the recent ones.".to_owned(),
+            true
+        )
+    );
+    assert_eq!(
+        long,
+        (
+            "text is a short note: at most 500 characters, not 501".to_owned(),
+            true
+        )
+    );
+    assert_eq!(
+        notes,
+        json!([{
+            "id": 1, "time": "<time>", "source": "annotate",
+            "text": "N+1 removed with select_related(), commit abc123", "session_id": "<session>", "client": "",
+        }])
+    );
+}
+
+/// A session as the console reads it, its times and id named.
+fn named_session(mut session: Value) -> Value {
+    for key in ["id", "started", "last_seen"] {
+        session[key] = json!(format!("<{key}>"));
+    }
+    for call in session["calls"].as_array_mut().into_iter().flatten() {
+        call["time"] = json!("<time>");
+        call["duration"] = json!("<duration>");
+    }
+    session
+}
+
+#[tokio::test]
+async fn each_call_is_recorded_in_the_session_of_its_connection() {
+    let dir = store(
+        "session",
+        &[
+            example("python-django-n-plus-one.json"),
+            fixed_root("01M4GPC1ESW50X1ZHJJ3ZNP7V3"),
+        ],
+    );
+    let server = Server::new(dir.clone(), false);
+    let call = |id: i64, name: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+    let replies = exchange(
+        &server,
+        &[
+            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "claude-code", "version": "2.1.3"},
+            }}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            call(1, "get_trace", json!({"id": N_PLUS_ONE})),
+            call(
+                2,
+                "check",
+                json!({"trace": N_PLUS_ONE, "rules": {"sql_max": 10, "no_new_issues": false}}),
+            ),
+            call(
+                3,
+                "compare_traces",
+                json!({"before": N_PLUS_ONE, "after": "01M4GPC1ESW50X1ZHJJ3ZNP7V3"}),
+            ),
+            call(
+                4,
+                "annotate",
+                json!({"trace": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "text": "select_related() added"}),
+            ),
+            call(5, "get_trace", json!({"id": "01M4GPC1BHG83SW8X460V2ZZZZ"})),
+            call(
+                6,
+                "find_traces",
+                json!({"query": "route:/", "headers": {"X-Secret": "s3cret"}}),
+            ),
+        ],
+    )
+    .await;
+    // Another connection: a session of its own.
+    tool(&server, "list_issues", json!({})).await;
+    let reader = tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&dir));
+    let sessions = reader.agent_sessions(10).unwrap();
+    let first = sessions
+        .iter()
+        .find(|session| session["client"] == "claude-code")
+        .unwrap();
+    let mut session = reader
+        .agent_session(first["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    let traces = session.as_object_mut().unwrap().remove("traces").unwrap();
+
+    assert_eq!(replies.len(), 7);
+    assert_eq!(sessions.len(), 2);
+    let project = dir.file_name().unwrap().to_str().unwrap();
+    assert_eq!(
+        named_session(session),
+        json!({
+            "id": "<id>", "client": "claude-code", "client_version": "2.1.3", "transport": "stdio",
+            "project": project, "started": "<started>", "last_seen": "<last_seen>",
+            "counts": {
+                "calls": 6, "requests": 0, "checks_passed": 0, "checks_failed": 1, "reports": 0, "notes": 1,
+                "refused": 1,
+            },
+            "calls": [
+                {
+                    "id": 1, "time": "<time>", "duration": "<duration>", "tool": "get_trace",
+                    "args": {"id": N_PLUS_ONE}, "ok": true, "verdict": null,
+                    "summary": "GET / → 200 · 28 ms · 151 SQL (3 ms) · view blog.views.post_list", "detail": {},
+                    "traces": [N_PLUS_ONE],
+                },
+                {
+                    "id": 2, "time": "<time>", "duration": "<duration>", "tool": "check",
+                    "args": {"trace": N_PLUS_ONE, "rules": {"sql_max": 10, "no_new_issues": false}}, "ok": true,
+                    "verdict": "FAIL",
+                    "summary": "sql 151 > 10 (rules)",
+                    "detail": {"endpoints": [{
+                        "endpoint": "GET /", "verdict": "FAIL", "traces": [N_PLUS_ONE], "console_url": null,
+                        "results": [
+                            {"rule": "no_errors", "status": "ok", "text": "no errors", "trace": null},
+                            {"rule": "sql_max", "status": "fail", "text": "sql 151 > 10 (rules)", "trace": N_PLUS_ONE},
+                        ],
+                    }]},
+                    "traces": [N_PLUS_ONE],
+                },
+                {
+                    "id": 3, "time": "<time>", "duration": "<duration>", "tool": "compare_traces",
+                    "args": {"before": N_PLUS_ONE, "after": "01M4GPC1ESW50X1ZHJJ3ZNP7V3"}, "ok": true,
+                    "verdict": null, "summary": "151 → 2 SQL, 28 ms → 6 ms, 3 fixed",
+                    "detail": {
+                        "before": {
+                            "id": N_PLUS_ONE, "duration_us": 27_637, "sql": 151, "status": "ok", "issues": 3,
+                            "console_url": null,
+                        },
+                        "after": {
+                            "id": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "duration_us": 6_032, "sql": 2, "status": "ok",
+                            "issues": 0, "console_url": null,
+                        },
+                    },
+                    "traces": [N_PLUS_ONE, "01M4GPC1ESW50X1ZHJJ3ZNP7V3"],
+                },
+                {
+                    "id": 4, "time": "<time>", "duration": "<duration>", "tool": "annotate",
+                    "args": {"trace": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "text": "select_related() added"}, "ok": true,
+                    "verdict": null, "summary": "select_related() added", "detail": {},
+                    "traces": ["01M4GPC1ESW50X1ZHJJ3ZNP7V3"],
+                },
+                {
+                    "id": 5, "time": "<time>", "duration": "<duration>", "tool": "get_trace",
+                    "args": {"id": "01M4GPC1BHG83SW8X460V2ZZZZ"}, "ok": false, "verdict": null,
+                    "summary": "No trace 01M4GPC1BHG83SW8X460V2ZZZZ: find_traces lists the recent ones.",
+                    "detail": {}, "traces": [],
+                },
+                {
+                    "id": 6, "time": "<time>", "duration": "<duration>", "tool": "find_traces",
+                    "args": {"query": "route:/", "headers": ["X-Secret"]}, "ok": true, "verdict": null,
+                    "summary": "2 traces", "detail": {}, "traces": [],
+                },
+            ],
+        })
+    );
+    let mut stored: Vec<&String> = traces.as_object().unwrap().keys().collect();
+    stored.sort();
+    assert_eq!(
+        stored,
+        ["01M4GPC1BHG83SW8X460V23TM0", "01M4GPC1ESW50X1ZHJJ3ZNP7V3"]
+    );
+    // Read, not made: no trace here is the agent's own.
+    assert_eq!(traces[N_PLUS_ONE]["agent"], false);
+}
+
+#[tokio::test]
+async fn a_report_notes_its_summary_on_the_after_trace() {
+    let dir = store(
+        "report-note",
+        &[
+            example("python-django-n-plus-one.json"),
+            fixed_root("01M4GPC1ESW50X1ZHJJ3ZNP7V3"),
+        ],
+    );
+    let server =
+        Server::new(dir.clone(), false).with_snapshot_file(tracepanel_server::snapshot_file);
+
+    tool_result(
+        &server,
+        "report",
+        json!({"before": N_PLUS_ONE, "after": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "title": "Fix N+1 in the post list"}),
+    )
+    .await;
+    let reader = tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&dir));
+    let mut notes = reader.related("01M4GPC1ESW50X1ZHJJ3ZNP7V3").unwrap()["notes"].clone();
+    notes[0]["time"] = json!("<time>");
+    notes[0]["session_id"] = json!("<session>");
+    let session = reader.agent_sessions(1).unwrap()[0]["id"].clone();
+    let mut call = reader
+        .agent_session(session.as_str().unwrap())
+        .unwrap()
+        .unwrap()["calls"][0]
+        .take();
+    call["time"] = json!("<time>");
+    call["duration"] = json!("<duration>");
+    let folder = std::fs::read_dir(dir.join("reports"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .into_string()
+        .unwrap();
+
+    assert_eq!(
+        notes,
+        json!([{
+            "id": 1, "time": "<time>", "source": "report",
+            "text": "Fix N+1 in the post list: GET /: 151 → 2 SQL, 28 ms → 6 ms, 3 N+1 fixed",
+            "session_id": "<session>", "client": "",
+        }])
+    );
+    assert_eq!(reader.related(N_PLUS_ONE).unwrap().get("notes"), None);
+
+    assert_eq!(
+        call,
+        json!({
+            "id": 1, "time": "<time>", "duration": "<duration>", "tool": "report",
+            "args": {"before": N_PLUS_ONE, "after": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "title": "Fix N+1 in the post list"},
+            "ok": true, "verdict": null, "summary": "GET /: 151 → 2 SQL, 28 ms → 6 ms, 3 N+1 fixed",
+            "detail": {
+                "title": "Fix N+1 in the post list", "endpoint": "GET /",
+                "before": {
+                    "id": N_PLUS_ONE, "duration_us": 27_637, "sql": 151, "status": "ok", "http_status": 200,
+                    "issues": 3, "console_url": null,
+                },
+                "after": {
+                    "id": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "duration_us": 6_032, "sql": 2, "status": "ok",
+                    "http_status": 200, "issues": 0, "console_url": null,
+                },
+                "issues": {"fixed": 3, "new": 0, "still": 0},
+                "files": {
+                    "report": format!("reports/{folder}/report.md"),
+                    "before": format!("reports/{folder}/fix-n-plus-1-in-the-post-list-before.html"),
+                    "after": format!("reports/{folder}/fix-n-plus-1-in-the-post-list-after.html"),
+                },
+            },
+            "traces": [N_PLUS_ONE, "01M4GPC1ESW50X1ZHJJ3ZNP7V3"],
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_request_the_agent_made_is_its_own() {
+    let dir = store("request-made", &[]);
+    let (port, _told) = app(dir.clone(), true);
+    let server =
+        Server::new(dir.clone(), false).with_app_url(Some(format!("http://127.0.0.1:{port}")));
+
+    let (text, failed) = tool(
+        &server,
+        "request",
+        json!({"path": "/?page=2", "headers": {"Authorization": "Bearer secret"}, "body": "x"}),
+    )
+    .await;
+    let reader = tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&dir));
+    let made = reader.search_traces("by:agent", 10, None).unwrap().items;
+    let session = reader.agent_sessions(1).unwrap()[0]["id"].clone();
+    let call = reader
+        .agent_session(session.as_str().unwrap())
+        .unwrap()
+        .unwrap()["calls"][0]
+        .clone();
+
+    assert!(!failed, "{text}");
+    let id = format!("01M4GPC1BHG83SW8X460V2{:04}", port % 10000);
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0]["id"], json!(id));
+    assert_eq!(made[0]["agent"], true);
+    // No values: the query, the headers' values and the body stay out.
+    assert_eq!(
+        call["args"],
+        json!({"path": "/?…", "headers": ["Authorization"], "body": "…"})
+    );
+    assert_eq!(
+        call["summary"],
+        "GET / → 200 · 28 ms · 151 SQL (3 ms) · view blog.views.post_list · 3 issues"
+    );
+    assert_eq!(call["detail"], json!({"method": "GET", "status": 200}));
+    assert_eq!(call["traces"], json!([id]));
+}
+
+/// A project's store, as `<project>/.tracepanel` in a folder of the test's own: its agent's project is `project`.
+fn project_store(base: &Path, project: &str, docs: &[Value]) -> PathBuf {
+    let dir = base.join(project).join(".tracepanel");
+    std::fs::create_dir_all(&dir).unwrap();
+    write(&dir, docs);
+    dir
+}
+
+/// Says in the registry that an agent serves `dir`'s console at `console`, answering with `token`.
+fn register(registry: &Path, name: &str, dir: &Path, console: &str, token: &str) {
+    std::fs::create_dir_all(registry).unwrap();
+    std::fs::write(
+        registry.join(format!("{name}.json")),
+        json!({"pid": 1, "dir": dir, "console": console, "token": token}).to_string(),
+    )
+    .unwrap();
+}
+
+/// Per-repo mode: the BFF's project and the API's each have a store and an agent. The MCP server in the BFF's
+/// project follows the chain into the API's store as the console does: asked through the registry, with the token, no
+/// agent of its own needed; a neighbour gone is dropped, one that doesn't answer is said and slows one answer only.
+// Two threads: the snapshots below ask the neighbour, served on this runtime, from the test's own thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chain_goes_on_into_another_projects_store_through_its_agent() {
+    let base =
+        std::env::temp_dir().join(format!("tracepanel-mcp-{}-neighbours", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let registry = base.join("cache").join("agents");
+    // SAFETY: no other test of this binary reads the registry: their servers ask no neighbours.
+    unsafe { std::env::set_var("TRACEPANEL_CACHE_DIR", base.join("cache")) };
+    let token = tracepanel_server::neighbors::token();
+    tracepanel_server::identify(token.clone(), "http://127.0.0.1:1/".to_owned());
+
+    let start = tracepanel_store_local::search::now_us() - 5_000_000;
+    let mut docs = chain_docs(start);
+    docs[1]["spans"][1]["attrs"]["db.params"] = json!(["secret-author"]);
+    docs[1]["profile"] = quick_profile();
+    let bff = project_store(&base, "library-bff", &docs[..1]);
+    let api = project_store(&base, "library-api", &docs[1..]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let console = format!("http://{}/", listener.local_addr().unwrap());
+    let agent = tracepanel_server::router(
+        tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&api)),
+        tracepanel_protocol::Activity::default(),
+    );
+    tokio::spawn(axum::serve(listener, agent).into_future());
+    register(&registry, "api", &api, &console, &token);
+    let neighbours = std::sync::Arc::new(tracepanel_server::neighbors::Asking::except_store(&bff));
+    let server = Server::new(bff.clone(), false).with_neighbours(neighbours);
+    let id = chain_id(1);
+    let (api1, api2) = (chain_id(2), chain_id(3));
+
+    let (trace, _) = tool(&server, "get_trace", json!({"id": id})).await;
+    let (logs, _) = tool(&server, "search_logs", json!({"trace": id})).await;
+    let (calls, _) = tool(&server, "list_calls", json!({"trace": id})).await;
+    let (profile, _) = tool(&server, "get_profile", json!({"id": id, "top": 1})).await;
+    let (compared, _) = tool(
+        &server,
+        "compare_traces",
+        json!({"before": id, "after": id}),
+    )
+    .await;
+    let alone = Server::new(bff.clone(), false);
+    let (unfollowed, _) = tool(&alone, "list_calls", json!({"trace": id})).await;
+    let reader = tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&bff));
+    let asking = tracepanel_server::neighbors::Asking::except_store(&bff);
+    let remote = |owner: &str| tracepanel_store_local::Neighbours::served(&asking, &reader, owner);
+    let shared = tracepanel_server::snapshot_data(&reader, &id, false, &remote)
+        .unwrap()
+        .unwrap();
+    let kept = tracepanel_server::snapshot_data(&reader, &id, true, &remote)
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        trace.contains(&format!(
+            "chain: 2 traces down its calls (library-api); logs → search_logs trace:{id}
+in project library-api, from its agent: 2 traces
+  {api1}  http GET /authors/1 · 1 ms · 1 SQL (0.1 ms) → {console}#/t/{api1}
+  {api2}  http GET /authors/2 · 1 ms · 1 SQL (0.1 ms) → {console}#/t/{api2}
+profiled down its calls: 1 trace (library-api) → get_profile id:{id}
+their warnings and worse (1):
+  +0.2 ms error library-api app.db: no author 1"
+        )),
+        "{trace}"
+    );
+    assert!(!trace.contains("not traced"), "{trace}");
+    assert!(!trace.contains("didn't answer"), "{trace}");
+
+    assert!(
+        profile.contains(&format!(
+            "library-api · http GET /authors/1 · 1 ms · 1 SQL (0.1 ms) · {api1} · in its project's console: {console}#/t/{api1}?tab=profile\nCPU profile:"
+        )),
+        "{profile}"
+    );
+    assert!(
+        compared.contains(&format!(
+            "those down their chain of calls → get_profile id:{id}"
+        )),
+        "{compared}"
+    );
+
+    assert_eq!(
+        logs,
+        format!(
+            "logs of {id} and its chain (4 records in 3 traces):
+error 1 · warning 1 · info 2 · by app: library-api 2 · library-bff 2
+first error: +0.2 ms error library-api app.db: no author 1
++0.0 ms info library-bff yoga: query Books
++0.1 ms warning library-bff resolvers: slow author
++0.2 ms error library-api app.db: no author 1
++0.5 ms info library-api app.db: author 2"
+        )
+    );
+
+    assert_eq!(
+        calls,
+        format!(
+            "sql calls of {id} and its chain: 2 calls · 0.2 ms · 0.2 ms on the clock · slowest 0.1 ms (library-api) · by app: library-api 2
+×2 in 2 traces · 0.2 ms · library-api default: SELECT author"
+        )
+    );
+    assert_eq!(unfollowed, format!("sql calls of {id}: none"));
+
+    // Values as the MCP server's own rule says, for the other project's traces too.
+    assert!(!shared.to_string().contains("secret-author"));
+    assert!(kept.to_string().contains("secret-author"));
+    assert_eq!(shared["traces"][&api1]["id"], api1.as_str());
+
+    // A neighbour gone (its port closed, its entry left) is dropped; one that takes the connection and says nothing
+    // is said, and left out of the next answer without waiting again.
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone_console = format!("http://{}/", gone.local_addr().unwrap());
+    drop(gone);
+    let hung = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hung_console = format!("http://{}/", hung.local_addr().unwrap());
+    std::fs::remove_file(registry.join("api.json")).unwrap();
+    register(
+        &registry,
+        "gone",
+        &base.join("orders").join(".tracepanel"),
+        &gone_console,
+        &token,
+    );
+    register(
+        &registry,
+        "hung",
+        &base.join("billing").join(".tracepanel"),
+        &hung_console,
+        &token,
+    );
+    let neighbours = std::sync::Arc::new(tracepanel_server::neighbors::Asking::except_store(&bff));
+    let server = Server::new(bff.clone(), false).with_neighbours(neighbours);
+
+    let asked = std::time::Instant::now();
+    let (first, _) = tool(&server, "get_trace", json!({"id": id})).await;
+    let first_took = asked.elapsed();
+    let asked = std::time::Instant::now();
+    let (second, _) = tool(&server, "search_logs", json!({"trace": id})).await;
+    let second_took = asked.elapsed();
+
+    let note = format!(
+        "note: the agent of billing ({hung_console}) didn't answer in time: its traces down the chain are left out"
+    );
+    assert!(first.ends_with(&format!("\n{note}")), "{first}");
+    assert!(!first.contains("orders"), "{first}");
+    assert!(
+        first_took < std::time::Duration::from_secs(2),
+        "{first_took:?}"
+    );
+    assert_eq!(
+        second,
+        format!(
+            "logs of {id} (2 records in 1 trace):
+warning 1 · info 1 · by app: library-bff 2
++0.0 ms info library-bff yoga: query Books
++0.1 ms warning library-bff resolvers: slow author
+{note}"
+        )
+    );
+    assert!(
+        second_took < std::time::Duration::from_millis(300),
+        "{second_took:?}"
+    );
+    assert!(!registry.join("gone.json").exists());
+    drop(hung);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `/mcp` served as the console serves it, on a free port of this machine: its URL.
+async fn over_http(server: &Server, token: Option<&str>) -> String {
+    let router = tracepanel_mcp::http::router(server.clone(), token.map(str::to_owned));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{addr}/mcp")
+}
+
+/// What came back over HTTP: the status, the headers and the body.
+struct Answer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Answer {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The JSON-RPC messages in an SSE stream's `data:` lines, or the JSON body, as the server wrote them.
+    fn messages(&self) -> Vec<String> {
+        if self.header("content-type") == Some("application/json") {
+            return vec![self.body.clone()];
+        }
+        self.body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| data.starts_with('{'))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// A POST of `message` to `url` with `headers`, as a Streamable HTTP client sends it.
+async fn post(url: &str, message: &Value, headers: &[(&str, &str)]) -> Answer {
+    let (url, body) = (url.to_owned(), message.to_string());
+    let mut sent: Vec<(String, String)> = vec![
+        ("content-type".into(), "application/json".into()),
+        (
+            "accept".into(),
+            "application/json, text/event-stream".into(),
+        ),
+    ];
+    sent.extend(
+        headers
+            .iter()
+            .map(|(name, value)| ((*name).into(), (*value).into())),
+    );
+    tokio::task::spawn_blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .build()
+            .into();
+        let mut request = ureq::http::Request::builder().method("POST").uri(&url);
+        for (name, value) in &sent {
+            request = request.header(name, value);
+        }
+        let mut response = agent.run(request.body(body).unwrap()).unwrap();
+        Answer {
+            status: response.status().as_u16(),
+            headers: response
+                .headers()
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
+                .collect(),
+            body: response.body_mut().read_to_string().unwrap(),
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// The headers a client of the stateless era sends with `message`.
+fn modern_headers(message: &Value) -> Vec<(&'static str, String)> {
+    let method = message["method"].as_str().unwrap().to_owned();
+    let mut headers = vec![
+        ("mcp-protocol-version", "2026-07-28".to_owned()),
+        ("mcp-method", method.clone()),
+    ];
+    if method == "tools/call" {
+        headers.push((
+            "mcp-name",
+            message["params"]["name"].as_str().unwrap().to_owned(),
+        ));
+    }
+    headers
+}
+
+/// The reply to one stateless request over HTTP, as the server wrote it.
+async fn modern_over_http(url: &str, message: &Value) -> String {
+    let headers = modern_headers(message);
+    let headers: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    let answer = post(url, message, &headers).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let mut messages = answer.messages();
+    assert_eq!(messages.len(), 1, "{}", answer.body);
+    messages.remove(0)
+}
+
+/// The same calls of both eras over stdio and over HTTP: the same replies, to the byte.
+#[tokio::test]
+async fn over_http_the_same_answers_as_over_stdio() {
+    let dir = store("http-same", &examples());
+    // Links to a console, as when the agent serves one: the same in both.
+    std::fs::write(dir.join("console.addr"), "http://127.0.0.1:8765/\n").unwrap();
+    let call = |id, name: &str, arguments: Value| {
+        modern(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+    };
+    let requests = [
+        modern(1, "server/discover", json!({})),
+        modern(2, "tools/list", json!({})),
+        call(3, "find_traces", json!({})),
+        call(4, "get_trace", json!({"id": N_PLUS_ONE, "focus": "sql"})),
+        call(
+            5,
+            "compare_traces",
+            json!({"before": N_PLUS_ONE, "after": FIXED}),
+        ),
+        call(6, "list_issues", json!({})),
+        call(7, "check", json!({"trace": ERROR})),
+        call(8, "get_trace", json!({"id": "nope"})),
+        call(9, "drop_tables", json!({})),
+    ];
+
+    let mut sql = Vec::new();
+    for values in [false, true] {
+        let server =
+            Server::new(dir.clone(), values).with_snapshot_file(tracepanel_server::snapshot_file);
+        let url = over_http(
+            &Server::new(dir.clone(), false).with_snapshot_file(tracepanel_server::snapshot_file),
+            None,
+        )
+        .await;
+        let url = if values {
+            format!("{url}?values=1")
+        } else {
+            url
+        };
+        for request in &requests {
+            let stdio = exchange_lines(&server, std::slice::from_ref(request))
+                .await
+                .remove(0);
+            let http = modern_over_http(&url, request).await;
+            assert_eq!(
+                named_ago(&http),
+                named_ago(&stdio),
+                "{request} values={values}"
+            );
+            if request["id"] == 4 {
+                sql.push(http);
+            }
+        }
+    }
+    assert_ne!(sql[0], sql[1], "?values=1 shows the SQL parameters");
+
+    // The earlier era: initialize, a session, then its requests.
+    let server = Server::new(dir.clone(), false);
+    let url = over_http(&server, None).await;
+    let initialize = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18",
+        "capabilities": {},
+        "clientInfo": {"name": "claude-code", "version": "2.1"},
+    }});
+    let later = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "get_trace", "arguments": {"id": N_PLUS_ONE},
+        }}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+    ];
+    let mut messages = vec![
+        initialize.clone(),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    ];
+    messages.extend(later.iter().cloned());
+    let stdio = exchange_lines(&server, &messages).await;
+
+    let opened = post(&url, &initialize, &[]).await;
+    assert_eq!(opened.status, 200, "{}", opened.body);
+    let session = opened
+        .header("mcp-session-id")
+        .expect("a session")
+        .to_owned();
+    let with_session = [
+        ("mcp-session-id", session.as_str()),
+        ("mcp-protocol-version", "2025-06-18"),
+    ];
+    let mut http = opened.messages();
+    let initialized = post(&url, &messages[1], &with_session).await;
+    assert_eq!(initialized.status, 202, "{}", initialized.body);
+    for request in &later {
+        http.extend(post(&url, request, &with_session).await.messages());
+    }
+    assert_eq!(http.len(), 4);
+    for (http, stdio) in http.iter().zip(&stdio) {
+        assert_eq!(named_ago(http), named_ago(stdio));
+    }
+    let tools: Value = serde_json::from_str(&http[1]).unwrap();
+    assert_eq!(names(&tools["result"]["tools"]), TOOLS);
+    let request_write = &tools["result"]["tools"].as_array().unwrap()[11];
+    assert_eq!(
+        (
+            &request_write["name"],
+            &request_write["annotations"]["destructiveHint"]
+        ),
+        (&json!("request_write"), &json!(true))
+    );
+}
+
+#[tokio::test]
+async fn over_http_apps_when_the_url_asks() {
+    let dir = store("http-apps", &examples());
+    let url = over_http(&with_apps(Server::new(dir.clone(), false)), None).await;
+    let list = modern_from(1, "tools/list", json!({}), renders_apps());
+
+    let plain = modern_over_http(&url, &list).await;
+    let apps = modern_over_http(&format!("{url}?apps=1"), &list).await;
+
+    let stdio_plain = exchange_lines(
+        &Server::new(dir.clone(), false),
+        std::slice::from_ref(&list),
+    )
+    .await;
+    let stdio_apps = exchange_lines(
+        &with_apps(Server::new(dir, false)),
+        std::slice::from_ref(&list),
+    )
+    .await;
+    assert_eq!(plain, stdio_plain[0]);
+    assert_eq!(apps, stdio_apps[0]);
+    assert_ne!(plain, apps);
+}
+
+#[tokio::test]
+async fn over_http_other_sites_and_hosts_are_refused() {
+    let url = over_http(&Server::new(store("http-origin", &[]), false), None).await;
+    let list = modern(1, "tools/list", json!({}));
+    let headers = modern_headers(&list);
+    let mut headers: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+
+    headers.push(("origin", "https://evil.example"));
+    let page = post(&url, &list, &headers).await;
+    assert_eq!(
+        (page.status, page.body.as_str()),
+        (
+            403,
+            "Forbidden: /mcp takes no calls from other sites' pages (Origin)"
+        )
+    );
+
+    // A local page, as the MCP Inspector's.
+    headers.pop();
+    headers.push(("origin", "http://localhost:6274"));
+    assert_eq!(post(&url, &list, &headers).await.status, 200);
+
+    // DNS rebinding: a site's name pointed at this machine.
+    headers.pop();
+    headers.push(("host", "evil.example"));
+    let rebound = post(&url, &list, &headers).await;
+    assert_eq!(
+        (rebound.status, rebound.body.as_str()),
+        (
+            403,
+            "Forbidden: /mcp answers a Host of this machine: localhost, an IP address or a .internal name"
+        )
+    );
+
+    headers.pop();
+    let unknown = post(&format!("{url}?value=1"), &list, &headers).await;
+    assert_eq!(
+        (unknown.status, unknown.body.as_str()),
+        (400, "unknown option value: /mcp takes values and apps")
+    );
+}
+
+/// A call from another machine (10.0.0.5), with `authorization` if any.
+async fn from_elsewhere(
+    server: &Server,
+    token: Option<&str>,
+    authorization: Option<&str>,
+) -> (u16, Option<String>, String) {
+    use tower::ServiceExt;
+    let router = tracepanel_mcp::http::router(server.clone(), token.map(str::to_owned));
+    let list = modern(1, "tools/list", json!({}));
+    let mut request = axum::http::Request::post("/mcp")
+        .header("host", "dev.example:8765")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream");
+    for (name, value) in modern_headers(&list) {
+        request = request.header(name, value);
+    }
+    if let Some(authorization) = authorization {
+        request = request.header("authorization", authorization);
+    }
+    let mut request = request
+        .body(axum::body::Body::from(list.to_string()))
+        .unwrap();
+    let peer: std::net::SocketAddr = "10.0.0.5:50000".parse().unwrap();
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(peer));
+    let response = router.oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let challenge = response
+        .headers()
+        .get("www-authenticate")
+        .map(|value| value.to_str().unwrap().to_owned());
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, challenge, String::from_utf8(body.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn over_http_other_machines_only_with_the_opt_in_and_its_token() {
+    let server = Server::new(store("http-remote", &[]), false);
+
+    assert_eq!(
+        from_elsewhere(&server, None, None).await,
+        (
+            403,
+            None,
+            "Forbidden: /mcp answers this machine only; TRACEPANEL_MCP_REMOTE=1 on the agent opens it to others, \
+             with a token"
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        from_elsewhere(&server, None, Some("Bearer guess")).await.0,
+        403
+    );
+
+    let token = Some("0123456789abcdef0123456789abcdef");
+    assert_eq!(
+        from_elsewhere(&server, token, None).await,
+        (
+            401,
+            Some("Bearer".to_owned()),
+            "Unauthorized: from another machine, /mcp takes the agent's token, agent.token in the store \
+             (Authorization: Bearer)"
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        from_elsewhere(&server, token, Some("Bearer guess")).await.0,
+        401
+    );
+
+    let (status, _, body) = from_elsewhere(
+        &server,
+        token,
+        Some("Bearer 0123456789abcdef0123456789abcdef"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"find_traces\""), "{body}");
 }

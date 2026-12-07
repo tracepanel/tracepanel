@@ -52,7 +52,7 @@ export function IssuePage({
   const error = issue.kind === "error";
   return (
     <Reveal ready={occurrence}>
-      <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-9 px-10 pt-7 pb-16 *:min-w-0">
+      <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-9 px-10 max-sm:px-4 pt-7 pb-16 *:min-w-0">
         {/* One column no wider than the page: a long error message or SQL wraps instead of widening it. */}
         <header className="grid grid-cols-[minmax(0,1fr)] gap-3 *:min-w-0">
           <CrumbBar

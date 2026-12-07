@@ -167,7 +167,7 @@ fn side(doc: &Value, link: Option<&String>) -> Value {
         "status": text(doc, "status"),
         "http_status": doc["attrs"]["http.status_code"].as_i64(),
         "issues": doc["issues"].as_array().map_or(0, Vec::len),
-        "link": link,
+        "console_url": link,
     })
 }
 
@@ -192,9 +192,9 @@ fn write_snapshots(
     let mut written = Vec::new();
     for (side, doc) in docs {
         let id = text(doc, "id");
-        // The console's Share file of the trace: its own console left out of the other projects it asks.
-        let console = server.console().0.unwrap_or_default();
-        let page = file(&server.reader, id, server.values, None, Some(&console))?
+        // The console's Share file of the trace, with the other projects' traces down its calls.
+        let remote = |owner: &str| server.served(owner);
+        let page = file(&server.reader, id, server.values, None, &remote)?
             .ok_or_else(|| format!("trace {id} is no longer stored"))?;
         let path = folder.join(format!("{name}-{side}.html"));
         std::fs::write(&path, &page).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -459,6 +459,7 @@ pub(crate) fn report(server: &Server, args: &Value) -> Result<Answer, Refusal> {
         },
         "values": server.values,
         "markdown": markdown,
+        "console": after_link,
     });
     if written {
         markdown.push_str(&format!(
@@ -469,6 +470,7 @@ pub(crate) fn report(server: &Server, args: &Value) -> Result<Answer, Refusal> {
     Ok(Answer {
         text: markdown,
         structured: Some(structured),
+        facts: Value::Null,
     })
 }
 

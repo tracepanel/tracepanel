@@ -1,6 +1,7 @@
 //! The MCP server: what the project's traces say, for an AI coding agent (Claude Code, Cursor, Codex…), over stdio
-//! (`tracepanel-agent mcp`). It reads the store directly; `request` calls the app on this machine, `baseline_save`
-//! writes a baseline next to the store for `check`, and `report` writes its snapshot files next to it.
+//! (`tracepanel-agent mcp`) and over Streamable HTTP at `/mcp` on the console's port (`http`). It reads the store
+//! directly; `request` calls the app on this machine, `baseline_save` writes a baseline next to the store for `check`,
+//! and `report` writes its snapshot files next to it.
 //!
 //! The protocol is rmcp's, the official SDK: both its eras (stateless requests naming their version in `_meta`, and
 //! the earlier `initialize` handshake), discovery, caching hints. What is tracepanel's: the tools (`tools`) and how
@@ -10,10 +11,12 @@ mod apps;
 pub mod budgets;
 pub mod check;
 mod compact;
+pub mod http;
 mod links;
 mod profile;
 mod report;
 mod request;
+mod session;
 mod shares;
 mod split;
 mod tools;
@@ -33,9 +36,9 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tracepanel_store_local::Reader;
+use tracepanel_store_local::{Chain, Neighbours, Reader, Remote, ServedCalls};
 
 const INSTRUCTIONS: &str = "Tracepanel records what the app does on each request, task and command: SQL, errors, \
     logs, timings; and finds issues in it (N+1 and duplicate queries, slow queries, long transactions, exceptions) \
@@ -49,8 +52,10 @@ const INSTRUCTIONS: &str = "Tracepanel records what the app does on each request
     baseline_save keeps (save it before a change), else no errors and no new issues since the endpoint's previous \
     trace; check after each fix. Once a change is verified, call report with the traces before and after and show \
     its Markdown to the user (for the PR or the chat): what changed, where in the code, console links and snapshot \
-    files to attach. Answers end with a console link to what they name. Answers and snapshots leave out SQL \
-    parameters and variables' values unless the server was started with --values.";
+    files to attach. annotate leaves a short note on a trace for the user (what changed and why); the user sees \
+    each call of this session in the console's Agent page. Answers end with a console link to what they name. \
+    Answers and snapshots leave out SQL parameters and variables' values unless the server was started with \
+    --values (over HTTP, its URL with ?values=1).";
 
 pub struct Server {
     reader: Reader,
@@ -66,13 +71,16 @@ pub struct Server {
     snapshot_file: Option<SnapshotFile>,
     /// MCP Apps (`--apps`): the trace viewer, for clients that render it.
     apps: Option<apps::Apps>,
+    /// The agents of the other projects on this machine, asked as the console asks them: a chain of calls goes on
+    /// into their stores.
+    neighbours: Option<Arc<dyn Neighbours>>,
 }
 
 /// A trace shared as one HTML file, as the console's Share makes it:
 /// `tracepanel_server::snapshot_file`, given by the binary (the console's UI is the server's): the store, the trace,
-/// with values, the query plans, this agent's console. None when the trace isn't stored.
+/// with values, the query plans, the other projects' traces down its calls. None when the trace isn't stored.
 pub type SnapshotFile =
-    fn(&Reader, &str, bool, Option<&Value>, Option<&str>) -> Result<Option<String>, String>;
+    fn(&Reader, &str, bool, Option<&Value>, Remote) -> Result<Option<String>, String>;
 
 impl Server {
     /// The server for the store in `dir` (`.tracepanel`).
@@ -87,7 +95,40 @@ impl Server {
             app_url: None,
             snapshot_file: None,
             apps: None,
+            neighbours: None,
         }
+    }
+
+    /// The other projects' agents on this machine (`tracepanel_server::neighbors::Asking`, given by the binary): the
+    /// traces down a chain of calls that their stores hold come into the answers, as in the console.
+    pub fn with_neighbours(mut self, neighbours: Arc<dyn Neighbours>) -> Self {
+        self.neighbours = Some(neighbours);
+        self
+    }
+
+    /// Other projects' traces for the calls of trace `id` that no trace here answered: their agents asked.
+    pub(crate) fn served(&self, id: &str) -> ServedCalls {
+        match &self.neighbours {
+            Some(neighbours) => neighbours.served(&self.reader, id),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// A trace's chain of calls (the trace alone without `whole`), into the other projects' stores too.
+    pub(crate) fn chain(
+        &self,
+        id: &str,
+        whole: bool,
+    ) -> Result<Option<Chain>, tracepanel_store_local::Error> {
+        self.reader.chain(id, whole, &|owner| self.served(owner))
+    }
+
+    /// The other projects' agents asked since `since` that didn't answer in time: (project, console).
+    pub(crate) fn silent_since(&self, since: std::time::Instant) -> Vec<(String, String)> {
+        self.neighbours
+            .as_ref()
+            .map(|neighbours| neighbours.silent_since(since))
+            .unwrap_or_default()
     }
 
     /// MCP Apps on (`--apps`): `get_trace`, `compare_traces` and `report` show the trace in the chat of a client that
@@ -122,7 +163,9 @@ impl Server {
         input: impl AsyncRead + Send + Unpin + 'static,
         output: impl AsyncWrite + Send + Unpin + 'static,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let running = Handler(Arc::new(self)).serve((input, output)).await?;
+        let running = Handler::new(Arc::new(self), "stdio")
+            .serve((input, output))
+            .await?;
         running.waiting().await?;
         Ok(())
     }
@@ -134,12 +177,20 @@ impl Clone for Server {
             Self::new(self.dir.clone(), self.values).with_app_url(self.app_url.clone());
         server.snapshot_file = self.snapshot_file;
         server.apps = self.apps.clone();
+        server.neighbours = self.neighbours.clone();
         server
     }
 }
 
-/// The server, shared with the threads its reads run on.
-struct Handler(Arc<Server>);
+/// The server, shared with the threads its reads run on; one per connection, with its session and its transport
+/// (`stdio`, `http`).
+struct Handler(Arc<Server>, Arc<session::Slot>, &'static str);
+
+impl Handler {
+    fn new(server: Arc<Server>, transport: &'static str) -> Self {
+        Self(server, Arc::default(), transport)
+    }
+}
 
 impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
@@ -183,14 +234,37 @@ impl ServerHandler for Handler {
         let name = request.name.to_string();
         let args = Value::Object(request.arguments.unwrap_or_default());
         let apps = self.apps(&context).is_some();
+        let client = context
+            .client_info()
+            .map(|info| (info.name, info.version))
+            .unwrap_or_default();
+        let stateless = context.peer.peer_info().is_none();
+        let (slot, transport) = (self.1.clone(), self.2);
         // SQLite reads (and wait_for_trace's waiting) block: off the async runtime.
         let answer = tokio::task::spawn_blocking(move || {
+            let started = (tracepanel_store_local::search::now_us(), Instant::now());
+            // The session's id first: annotate's note names it.
+            let session = server.store.exists().then(|| {
+                session::session_of(&server, &slot, client, transport, stateless, started.0)
+            });
             let answer = match (&server.apps, name.as_str()) {
                 (Some(on), apps::SNAPSHOT_TOOL) if apps => {
                     Some(apps::snapshot_part(&server, on, &args))
                 }
-                _ => tools::call(&server, &name, &args),
+                _ => tools::call(
+                    &server,
+                    &name,
+                    &args,
+                    session.as_ref().map(|s| s.id.as_str()),
+                ),
             };
+            // What the agent did, for the console: the viewer's own calls are no step of it.
+            if let (Some(session), Some(answer)) = (&session, &answer)
+                && name != apps::SNAPSHOT_TOOL
+            {
+                let took = started.1.elapsed().as_micros() as i64;
+                session::record(&server, session, &name, &args, answer, (started.0, took));
+            }
             let answer = match answer {
                 Some(Ok(answer)) if apps => Some(Ok(apps::shown(&name, &args, answer))),
                 answer => answer,

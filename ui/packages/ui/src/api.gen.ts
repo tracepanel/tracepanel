@@ -742,10 +742,128 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/agent/sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The AI coding agents' sessions through the MCP server (a stdio process or an HTTP session each), the latest active first, each with what its calls add up to. */
+        get: operations["listAgentSessions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agent/sessions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One session's tool calls, oldest first, and the traces they named that are still stored. */
+        get: operations["getAgentSession"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agent/files/{path}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A file a session's report wrote under the store's reports/ (`reports/<folder>/<file>`): its Markdown (as text) or a trace's snapshot file (HTML). Nothing else of the store's directory. */
+        get: operations["agentFile"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AgentSession: {
+            id: string;
+            /** @description The client's clientInfo name (claude-code, cursor); empty if it said none. */
+            client: string;
+            client_version: string;
+            /** @enum {string} */
+            transport: "stdio" | "http";
+            /** @description The project's folder name. */
+            project: string;
+            started: components["schemas"]["Time"];
+            last_seen: components["schemas"]["Time"];
+            counts: {
+                calls: number;
+                /** @description Requests it made to the app (request */
+                requests: number;
+                checks_passed: number;
+                checks_failed: number;
+                reports: number;
+                /** @description Notes it left with annotate. */
+                notes: number;
+                /** @description Calls the tool refused (a bad search */
+                refused: number;
+            };
+        };
+        AgentCall: {
+            id: number;
+            time: components["schemas"]["Time"];
+            duration: components["schemas"]["Duration"];
+            /** @description The MCP tool called. */
+            tool: string;
+            /** @description Its arguments as shown: without values unless the server shows them (a path without its query, header names without values, no body). */
+            args: Record<string, never>;
+            /** @description False when the tool refused. */
+            ok: boolean;
+            /**
+             * @description check's verdict.
+             * @enum {string|null}
+             */
+            verdict: "PASS" | "FAIL" | null;
+            /** @description One line: a request's status and numbers, what a check broke, a report's summary. */
+            summary: string;
+            /** @description What the page draws of it: a request's `method` and `status`; a check's `endpoints` (as check's structuredContent); compare_traces' `before` and `after`; a report's `title`, `endpoint`, `before`, `after`, `issues` (fixed, new, still: counts) and `files` (report, before, after: paths for /agent/files/). */
+            detail: Record<string, never> | null;
+            /** @description The traces it named */
+            traces: string[];
+        };
+        AgentSessionDetail: components["schemas"]["AgentSession"] & {
+            calls: components["schemas"]["AgentCall"][];
+            /** @description The traces its calls named that are still stored, by id. */
+            traces: {
+                [key: string]: components["schemas"]["TraceSummary"];
+            };
+        };
+        /** @description What an AI coding agent said of a trace. */
+        Note: {
+            id: number;
+            time: components["schemas"]["Time"];
+            /**
+             * @description annotate, or a report's summary on its after trace.
+             * @enum {string}
+             */
+            source: "annotate" | "report";
+            text: string;
+            session_id: string | null;
+            /** @description The session's client. */
+            client: string | null;
+        };
         /** @description Where a trace hangs in its chain. */
         ChainTrace: {
             id: string;
@@ -951,6 +1069,8 @@ export interface components {
              * @enum {string|null}
              */
             htmx: "request" | "boosted" | null;
+            /** @description Made by an AI coding agent's request tool (lists say; links leave it out). */
+            agent?: boolean;
         };
         LogRow: {
             id: number;
@@ -1841,6 +1961,8 @@ export interface components {
             via: {
                 [key: string]: string;
             };
+            /** @description What AI coding agents said of the trace (annotate, a report's summary), oldest first; only with some. */
+            notes?: components["schemas"]["Note"][];
             /** @description For a task run in a workflow (it has task.parent_id, task.root_id, task.group_id, task.depends_on or task.callback, or another run names its task.id): the runs around it. Absent otherwise. */
             workflow?: components["schemas"]["Workflow"];
         };
@@ -3866,6 +3988,77 @@ export interface operations {
                 };
             };
             403: components["responses"]["NotLocal"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listAgentSessions: {
+        parameters: {
+            query?: {
+                limit?: components["parameters"]["limit"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Sessions. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        sessions: components["schemas"]["AgentSession"][];
+                    };
+                };
+            };
+        };
+    };
+    getAgentSession: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The session. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentSessionDetail"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+        };
+    };
+    agentFile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                path: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The file. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                    "text/html": string;
+                };
+            };
             404: components["responses"]["NotFound"];
         };
     };

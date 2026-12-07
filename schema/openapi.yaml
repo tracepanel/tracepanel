@@ -897,6 +897,56 @@ paths:
         "403": { $ref: "#/components/responses/NotLocal" }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /agent/sessions:
+    get:
+      operationId: listAgentSessions
+      summary: >-
+        The AI coding agents' sessions through the MCP server (a stdio process or an HTTP session each), the latest
+        active first, each with what its calls add up to.
+      parameters:
+        - $ref: "#/components/parameters/limit"
+      responses:
+        "200":
+          description: Sessions.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                additionalProperties: false
+                properties:
+                  sessions: { type: array, items: { $ref: "#/components/schemas/AgentSession" } }
+  /agent/sessions/{id}:
+    get:
+      operationId: getAgentSession
+      summary: One session's tool calls, oldest first, and the traces they named that are still stored.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, pattern: "^[0-9A-Za-z-]{1,64}$" } }
+      responses:
+        "200":
+          description: The session.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentSessionDetail" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /agent/files/{path}:
+    get:
+      operationId: agentFile
+      summary: >-
+        A file a session's report wrote under the store's reports/ (`reports/<folder>/<file>`): its Markdown (as
+        text) or a trace's snapshot file (HTML). Nothing else of the store's directory.
+      parameters:
+        - { name: path, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The file.
+          content:
+            text/plain:
+              schema: { type: string }
+            text/html:
+              schema: { type: string }
+        "404": { $ref: "#/components/responses/NotFound" }
+
 components:
   parameters:
     scope:
@@ -952,6 +1002,78 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
   schemas:
+    AgentSession:
+      type: object
+      additionalProperties: false
+      required: [id, client, client_version, transport, project, started, last_seen, counts]
+      properties:
+        id: { type: string }
+        client: { type: string, description: "The client's clientInfo name (claude-code, cursor); empty if it said none." }
+        client_version: { type: string }
+        transport: { type: string, enum: [stdio, http] }
+        project: { type: string, description: The project's folder name. }
+        started: { $ref: "#/components/schemas/Time" }
+        last_seen: { $ref: "#/components/schemas/Time" }
+        counts:
+          type: object
+          additionalProperties: false
+          required: [calls, requests, checks_passed, checks_failed, reports, notes, refused]
+          properties:
+            calls: { type: integer }
+            requests: { type: integer, description: Requests it made to the app (request, request_write). }
+            checks_passed: { type: integer }
+            checks_failed: { type: integer }
+            reports: { type: integer }
+            notes: { type: integer, description: Notes it left with annotate. }
+            refused: { type: integer, description: Calls the tool refused (a bad search, no such trace). }
+    AgentCall:
+      type: object
+      additionalProperties: false
+      required: [id, time, duration, tool, args, ok, verdict, summary, detail, traces]
+      properties:
+        id: { type: integer }
+        time: { $ref: "#/components/schemas/Time" }
+        duration: { $ref: "#/components/schemas/Duration" }
+        tool: { type: string, description: The MCP tool called. }
+        args:
+          type: object
+          description: >-
+            Its arguments as shown: without values unless the server shows them (a path without its query, header
+            names without values, no body).
+        ok: { type: boolean, description: False when the tool refused. }
+        verdict: { type: [string, "null"], enum: [PASS, FAIL, null], description: check's verdict. }
+        summary: { type: string, description: "One line: a request's status and numbers, what a check broke, a report's summary." }
+        detail:
+          type: [object, "null"]
+          description: >-
+            What the page draws of it: a request's `method` and `status`; a check's `endpoints` (as check's
+            structuredContent); compare_traces' `before` and `after`; a report's `title`, `endpoint`, `before`,
+            `after`, `issues` (fixed, new, still: counts) and `files` (report, before, after: paths for
+            /agent/files/).
+        traces: { type: array, items: { type: string }, description: The traces it named, made or read. }
+    AgentSessionDetail:
+      allOf:
+        - $ref: "#/components/schemas/AgentSession"
+        - type: object
+          required: [calls, traces]
+          properties:
+            calls: { type: array, items: { $ref: "#/components/schemas/AgentCall" } }
+            traces:
+              type: object
+              description: The traces its calls named that are still stored, by id.
+              additionalProperties: { $ref: "#/components/schemas/TraceSummary" }
+    Note:
+      type: object
+      additionalProperties: false
+      required: [id, time, source, text, session_id, client]
+      description: What an AI coding agent said of a trace.
+      properties:
+        id: { type: integer }
+        time: { $ref: "#/components/schemas/Time" }
+        source: { type: string, enum: [annotate, report], description: "annotate, or a report's summary on its after trace." }
+        text: { type: string }
+        session_id: { type: [string, "null"] }
+        client: { type: [string, "null"], description: The session's client. }
     ChainTrace:
       type: object
       additionalProperties: false
@@ -1197,6 +1319,7 @@ components:
           type: [string, "null"]
           enum: [request, boosted, null]
           description: Sent by htmx (HX-Request); boosted when a boosted link or form loaded a whole page.
+        agent: { type: boolean, description: "Made by an AI coding agent's request tool (lists say; links leave it out)." }
     LogRow:
       type: object
       additionalProperties: false
@@ -2273,6 +2396,10 @@ components:
             (the task.enqueue, channel.send or outgoing call span), by trace id. The call tree shows a task under the
             span that enqueued it, and a call's trace under the call.
           additionalProperties: { type: string }
+        notes:
+          type: array
+          description: What AI coding agents said of the trace (annotate, a report's summary), oldest first; only with some.
+          items: { $ref: "#/components/schemas/Note" }
         workflow:
           $ref: "#/components/schemas/Workflow"
           description: >-

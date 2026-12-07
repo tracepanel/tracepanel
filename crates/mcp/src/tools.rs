@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tracepanel_store_local::{
-    Chain, ReadError, Selection, call_summary, chain_issues, log_summary, no_remote, search,
+    Chain, Member, ReadError, Selection, call_summary, chain_issues, log_summary, search,
 };
 
 const SEARCH: &str = "Search: free text and filters, e.g. `route:/api/* status>=500`, `has:n+1 duration>200ms`, \
@@ -201,9 +201,9 @@ pub(crate) fn list() -> Value {
         (
             "baseline_save",
             "Save a baseline",
-            "Keeps each endpoint's p50 time, SQL per call and issues, from the traces the query finds, in the \
-             store's directory (.tracepanel/baseline.json, not in git); check then compares with it. Save it before \
-             a change, check after.",
+            "Keeps each endpoint's p50 time, SQL per call and issues, from its latest 10 traces the query finds, \
+             in the store's directory (.tracepanel/baseline.json, not in git); check then compares with it. Save it \
+             before a change, right after making the requests, check after.",
             json!({"query": query("Which traces; empty for all.")}),
             vec![],
         ),
@@ -222,6 +222,18 @@ pub(crate) fn list() -> Value {
                 "title": {"type": "string", "description": "The heading, e.g. \"Fix N+1 in the product list\"; default: the endpoint."},
             }),
             vec!["before", "after"],
+        ),
+        (
+            "annotate",
+            "Note on a trace",
+            "A short note on a trace for the user: what was changed and why, e.g. `N+1 removed with \
+             select_related(), commit abc123`. The console and the panel show it on the trace, and the console's \
+             Agent page on this session's timeline. report notes its summary on the after trace by itself.",
+            json!({
+                "trace": {"type": "string", "description": "The trace's id."},
+                "text": {"type": "string", "maxLength": 500, "description": "The note: a line or two."},
+            }),
+            vec!["trace", "text"],
         ),
     ];
     Value::Array(
@@ -255,8 +267,8 @@ fn annotations(name: &str) -> Value {
         "baseline_save" => json!({
             "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false,
         }),
-        // Writes its files under .tracepanel/reports, a new folder each time.
-        "report" => json!({
+        // Writes its files under .tracepanel/reports, a new folder each time; annotate a note in the store.
+        "report" | "annotate" => json!({
             "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false,
         }),
         _ => json!({"readOnlyHint": true, "openWorldHint": false}),
@@ -289,13 +301,15 @@ fn output_schema(name: &str) -> Option<Value> {
         },
         "required": ["fingerprint", "kind", "title", "culprit"],
     });
+    // Where it is in the console, as the text's links say; null when the console isn't running.
+    let link = json!({"type": ["string", "null"]});
     let side = json!({
         "type": "object",
         "properties": {
             "id": {"type": "string"}, "duration_us": {"type": "integer"}, "sql": {"type": "integer"},
-            "status": {"type": "string"}, "issues": {"type": "integer"},
+            "status": {"type": "string"}, "issues": {"type": "integer"}, "console_url": link,
         },
-        "required": ["id", "duration_us", "sql", "status", "issues"],
+        "required": ["id", "duration_us", "sql", "status", "issues", "console_url"],
     });
     Some(match name {
         "find_traces" => json!({
@@ -308,10 +322,13 @@ fn output_schema(name: &str) -> Option<Value> {
                     "route": {"type": ["string", "null"]}, "status": {"type": "string"},
                     "http_status": {"type": ["integer", "null"]}, "duration_us": {"type": "integer"},
                     "sql": {"type": "integer"}, "issue_kinds": strings, "start_us": {"type": "integer"},
+                    "console_url": link,
                 },
-                "required": ["id", "kind", "name", "status", "duration_us", "sql", "issue_kinds", "start_us"],
-            }}},
-            "required": ["traces"],
+                "required": [
+                    "id", "kind", "name", "status", "duration_us", "sql", "issue_kinds", "start_us", "console_url",
+                ],
+            }}, "console": link},
+            "required": ["traces", "console"],
         }),
         "compare_traces" => json!({
             "type": "object",
@@ -331,8 +348,9 @@ fn output_schema(name: &str) -> Option<Value> {
                     "properties": {"statement": {"type": "string"}, "before": {"type": "integer"}, "after": {"type": "integer"}},
                     "required": ["statement", "before", "after"],
                 }},
+                "console": link,
             },
-            "required": ["before", "after", "issues", "statements"],
+            "required": ["before", "after", "issues", "statements", "console"],
         }),
         "check" => json!({
             "type": "object",
@@ -357,11 +375,13 @@ fn output_schema(name: &str) -> Option<Value> {
                             },
                             "required": ["rule", "status", "text", "trace"],
                         }},
+                        "console_url": link,
                     },
-                    "required": ["endpoint", "verdict", "traces", "results"],
+                    "required": ["endpoint", "verdict", "traces", "results", "console_url"],
                 }},
+                "console": link,
             },
-            "required": ["verdict", "endpoints"],
+            "required": ["verdict", "endpoints", "console"],
         }),
         "report" => {
             let side = json!({
@@ -369,9 +389,9 @@ fn output_schema(name: &str) -> Option<Value> {
                 "properties": {
                     "id": {"type": "string"}, "duration_us": {"type": "integer"}, "sql": {"type": "integer"},
                     "status": {"type": "string"}, "http_status": {"type": ["integer", "null"]},
-                    "issues": {"type": "integer"}, "link": {"type": ["string", "null"]},
+                    "issues": {"type": "integer"}, "console_url": link,
                 },
-                "required": ["id", "duration_us", "sql", "status", "http_status", "issues", "link"],
+                "required": ["id", "duration_us", "sql", "status", "http_status", "issues", "console_url"],
             });
             let placed = json!({
                 "type": "object",
@@ -409,10 +429,11 @@ fn output_schema(name: &str) -> Option<Value> {
                     },
                     "values": {"type": "boolean"},
                     "markdown": {"type": "string"},
+                    "console": link,
                 },
                 "required": [
                     "title", "summary", "endpoint", "before", "after", "issues", "statements", "files", "values",
-                    "markdown",
+                    "markdown", "console",
                 ],
             })
         }
@@ -464,6 +485,9 @@ pub(crate) fn required(args: &Value, key: &str) -> Result<String, Refusal> {
 pub(crate) struct Answer {
     pub(crate) text: String,
     pub(crate) structured: Option<Value>,
+    /// What the session's record of the call needs that the answer doesn't say as JSON (the trace a request or a
+    /// wait found), never sent to the client.
+    pub(crate) facts: Value,
 }
 
 impl From<String> for Answer {
@@ -471,25 +495,33 @@ impl From<String> for Answer {
         Self {
             text,
             structured: None,
+            facts: Value::Null,
         }
     }
 }
 
-/// A known tool's answer; `None` for a tool that isn't one.
-pub(crate) fn call(server: &Server, name: &str, args: &Value) -> Option<Result<Answer, Refusal>> {
+/// A known tool's answer; `None` for a tool that isn't one. `session`: the session the call is of, for `annotate`.
+pub(crate) fn call(
+    server: &Server,
+    name: &str,
+    args: &Value,
+    session: Option<&str>,
+) -> Option<Result<Answer, Refusal>> {
+    let started = Instant::now();
     let answer = match name {
         "find_traces" => find_traces(server, args),
         "get_trace" => get_trace(server, args).map(Answer::from),
         "get_profile" => get_profile(server, args).map(Answer::from),
-        "wait_for_trace" => wait_for_trace(server, args).map(Answer::from),
+        "wait_for_trace" => wait_for_trace(server, args),
         "compare_traces" => compare_traces(server, args),
         "list_issues" => list_issues(server, args).map(Answer::from),
         "get_issue" => get_issue(server, args).map(Answer::from),
         "list_endpoints" => list_endpoints(server, args).map(Answer::from),
         "list_calls" => list_calls(server, args).map(Answer::from),
         "search_logs" => search_logs(server, args).map(Answer::from),
-        "request" => crate::request::request(server, args, false).map(Answer::from),
-        "request_write" => crate::request::request(server, args, true).map(Answer::from),
+        "request" => crate::request::request(server, args, false),
+        "request_write" => crate::request::request(server, args, true),
+        "annotate" => crate::session::annotate(server, args, session),
         "check" => check_tool(server, args),
         "report" => crate::report::report(server, args),
         "baseline_save" => check::save_baseline(&server.dir, &string(args, "query"))
@@ -498,9 +530,35 @@ pub(crate) fn call(server: &Server, name: &str, args: &Value) -> Option<Result<A
         _ => return None,
     };
     Some(answer.map(|answer| Answer {
-        text: fit(answer.text),
-        structured: answer.structured,
+        text: with_silent(fit(answer.text), &server.silent_since(started)),
+        ..answer
     }))
+}
+
+/// The answer saying which other projects' agents didn't answer in time, their traces left out of the chain: before
+/// its console link, which ends it.
+fn with_silent(mut answer: String, silent: &[(String, String)]) -> String {
+    if silent.is_empty() {
+        return answer;
+    }
+    let agents: Vec<String> = silent
+        .iter()
+        .map(|(project, console)| format!("{project} ({console})"))
+        .collect();
+    let note = format!(
+        "\nnote: the agent of {} didn't answer in time: its traces down the chain are left out",
+        agents.join(", ")
+    );
+    let at = answer.rfind("\n\nconsole").unwrap_or(answer.len());
+    answer.insert_str(at, &note);
+    answer
+}
+
+/// The console of the project another project's trace in a chain is in: its agent's, as the console links it. None
+/// for this project's traces.
+fn neighbour_console(member: &Member) -> Option<Console> {
+    let console = member.row.as_ref()?["console"].as_str()?.to_owned();
+    Some(Console(Some(console)))
 }
 
 fn check_tool(server: &Server, args: &Value) -> Result<Answer, Refusal> {
@@ -515,25 +573,43 @@ fn check_tool(server: &Server, args: &Value) -> Result<Answer, Refusal> {
         ..check::Request::default()
     };
     let mut report = check::check(&server.dir, &request).map_err(Refusal)?;
-    report
-        .text
-        .push_str(&format!("\n\n{}", check_links(server, &report.structured)));
+    let links = check_links(server, &mut report.structured);
+    report.text.push_str(&format!("\n\n{links}"));
     Ok(Answer {
         text: report.text,
         structured: Some(report.structured),
+        facts: Value::Null,
     })
 }
 
-/// Where a check's endpoints are in the console: the newest trace of each that failed (each that passed, when none
-/// did), on the tab of what broke: its error, its new issues, else its call tree.
-fn check_links(server: &Server, structured: &Value) -> String {
+/// Where a check's endpoints are in the console: the newest trace of each, on the tab of what broke (its error, its
+/// new issues, else its call tree). The text names those that failed (each that passed, when none did); the JSON gets
+/// each endpoint's as `console_url`, and the first named as `console`, for clients that show the model the JSON.
+fn check_links(server: &Server, structured: &mut Value) -> String {
     let console = server.console();
-    if console.0.is_none() {
-        return links::NOT_RUNNING.to_owned();
-    }
     let endpoints = structured["endpoints"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
+        .as_array_mut()
+        .map_or(&mut [][..], Vec::as_mut_slice);
+    for endpoint in endpoints.iter_mut() {
+        let broke = |rule: &str| {
+            endpoint["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|result| result["rule"] == rule && result["status"] == "fail")
+        };
+        let tab = if broke("no_errors") {
+            "error"
+        } else if broke("no_new_issues") {
+            "issues"
+        } else {
+            "tree"
+        };
+        let link = endpoint["traces"][0]
+            .as_str()
+            .and_then(|id| console.trace(id, Some(tab), None));
+        endpoint["console_url"] = json!(link);
+    }
     let failed = |endpoint: &&Value| endpoint["verdict"] == "FAIL";
     let shown: Vec<&Value> = if endpoints.iter().any(|endpoint| failed(&endpoint)) {
         endpoints.iter().filter(failed).collect()
@@ -544,25 +620,17 @@ fn check_links(server: &Server, structured: &Value) -> String {
         .iter()
         .take(5)
         .filter_map(|endpoint| {
-            let broke = |rule: &str| {
-                endpoint["results"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|result| result["rule"] == rule && result["status"] == "fail")
-            };
-            let tab = if broke("no_errors") {
-                "error"
-            } else if broke("no_new_issues") {
-                "issues"
-            } else {
-                "tree"
-            };
-            let id = endpoint["traces"][0].as_str()?;
-            let link = console.trace(id, Some(tab), None)?;
-            Some((compact::text(endpoint, "endpoint").to_owned(), link))
+            let link = endpoint["console_url"].as_str()?;
+            Some((
+                compact::text(endpoint, "endpoint").to_owned(),
+                link.to_owned(),
+            ))
         })
         .collect();
+    structured["console"] = json!(lines.first().map(|(_, link)| link));
+    if console.0.is_none() {
+        return links::NOT_RUNNING.to_owned();
+    }
     match lines.as_slice() {
         [(_, link)] => format!("console: {link}"),
         _ => {
@@ -627,10 +695,9 @@ fn find_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
             .collect(),
         "No traces match.",
     );
-    let text = format!(
-        "{text}\n\n{}",
-        Console::line(server.console().list("traces", &query))
-    );
+    let console = server.console();
+    let list = console.list("traces", &query);
+    let text = format!("{text}\n\n{}", Console::line(list.clone()));
     let traces: Vec<Value> = page
         .items
         .iter()
@@ -641,12 +708,14 @@ fn find_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
                 "http_status": row["http_status"], "duration_us": compact::int(row, "duration"),
                 "sql": compact::int(row, "queries"), "issue_kinds": row["issue_kinds"],
                 "start_us": compact::int(row, "start"),
+                "console_url": console.trace(compact::text(row, "id"), None, None),
             })
         })
         .collect();
     Ok(Answer {
         text,
-        structured: Some(json!({"traces": traces})),
+        structured: Some(json!({"traces": traces, "console": list})),
+        facts: Value::Null,
     })
 }
 
@@ -671,9 +740,7 @@ fn shown(server: &Server, doc: &Value, focus: Focus) -> Result<String, Refusal> 
         search::now_us(),
         &|id| document(server, id).ok(),
     );
-    let chain = server
-        .reader
-        .chain(compact::text(doc, "id"), true, &no_remote)?;
+    let chain = server.chain(compact::text(doc, "id"), true)?;
     if let Some(chain) = &chain {
         if let Some(section) = chain_section(chain, compact::text(doc, "id")) {
             answer.push_str(&format!("\n\n{section}"));
@@ -763,7 +830,7 @@ fn chain_profiles(
     kind: Kind,
     top: usize,
 ) -> Result<Option<String>, Refusal> {
-    let Some(chain) = server.reader.chain(id, true, &no_remote)? else {
+    let Some(chain) = server.chain(id, true)? else {
         return Ok(None);
     };
     let apps = profiled_chain(&chain, kind);
@@ -789,12 +856,23 @@ fn chain_profiles(
         } else {
             compact::trace_head(docs[0])
         };
-        out.push_str(&format!("\n\n{app} · {what} · {}\n{body}", ids.join(", ")));
+        out.push_str(&format!("\n\n{app} · {what} · {}", ids.join(", ")));
+        // Another project's: its profile is in that project's console.
+        let link = chain
+            .members
+            .iter()
+            .find(|member| member.id() == ids[0])
+            .and_then(neighbour_console)
+            .and_then(|console| console.profile(ids[0], kind == Kind::Memory));
+        if let Some(link) = link {
+            out.push_str(&format!(" · in its project's console: {link}"));
+        }
+        out.push_str(&format!("\n{body}"));
     }
     Ok(Some(out))
 }
 
-fn wait_for_trace(server: &Server, args: &Value) -> Result<String, Refusal> {
+fn wait_for_trace(server: &Server, args: &Value) -> Result<Answer, Refusal> {
     let query = string(args, "query");
     let after = string(args, "after");
     let since = if after.is_empty() {
@@ -817,7 +895,11 @@ fn wait_for_trace(server: &Server, args: &Value) -> Result<String, Refusal> {
                 .min_by_key(|row| compact::int(row, "start"));
             if let Some(row) = found {
                 let doc = document(server, compact::text(row, "id"))?;
-                return shown(server, &doc, Focus::Issues);
+                return Ok(Answer {
+                    text: shown(server, &doc, Focus::Issues)?,
+                    structured: None,
+                    facts: json!({"trace": compact::text(row, "id")}),
+                });
             }
         }
         if Instant::now() >= deadline {
@@ -840,14 +922,14 @@ fn compare_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
     let (old, new) = (required(args, "before")?, required(args, "after")?);
     let before = document(server, &old)?;
     let after = document(server, &new)?;
-    let (mut answer, structured) = compact::compare(&before, &after);
+    let (mut answer, mut structured) = compact::compare(&before, &after);
     // Their profiles are their own: those of the traces down their calls are get_profile's.
     let mut chains = Vec::new();
     for id in [&old, &new] {
         if chains.contains(&format!("get_profile id:{id}")) {
             continue;
         }
-        let chain = server.reader.chain(id, true, &no_remote)?;
+        let chain = server.chain(id, true)?;
         if chain.is_some_and(|chain| !profiled_chain(&chain, Kind::Cpu).is_empty()) {
             chains.push(format!("get_profile id:{id}"));
         }
@@ -859,10 +941,11 @@ fn compare_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
         ));
     }
     let console = server.console();
-    match (
+    let (before_link, after_link) = (
         console.trace(&old, Some(links::trace_tab(&before)), None),
         console.trace(&new, Some(links::trace_tab(&after)), None),
-    ) {
+    );
+    match (&before_link, &after_link) {
         (Some(before), Some(after)) => {
             answer.push_str(&format!(
                 "\n\nconsole before: {before}\nconsole after:  {after}"
@@ -870,9 +953,14 @@ fn compare_traces(server: &Server, args: &Value) -> Result<Answer, Refusal> {
         }
         _ => answer.push_str(&format!("\n\n{}", links::NOT_RUNNING)),
     }
+    // The links for clients that show the model the JSON, not the text.
+    structured["before"]["console_url"] = json!(before_link);
+    structured["after"]["console_url"] = json!(after_link);
+    structured["console"] = json!(after_link);
     Ok(Answer {
         text: answer,
         structured: Some(structured),
+        facts: Value::Null,
     })
 }
 
@@ -1019,8 +1107,7 @@ fn flag(args: &Value, key: &str, default: bool) -> bool {
 fn scope_args(server: &Server, args: &Value) -> Result<(String, Chain, Selection), Refusal> {
     let id = string(args, "trace");
     let chain = server
-        .reader
-        .chain(&id, flag(args, "chain", true), &no_remote)?
+        .chain(&id, flag(args, "chain", true))?
         .ok_or_else(|| Refusal(format!("No trace {id}: find_traces lists the recent ones.")))?;
     let selection = Selection {
         targets: string(args, "span")
@@ -1160,11 +1247,19 @@ fn chain_section(chain: &Chain, id: &str) -> Option<String> {
                     ))
         })
         .collect();
+    let listed = chain.members.len() - 1;
+    // A limit left some out: the counts below are of the first ones.
+    let cut = if chain.left_out > 0 {
+        format!(", the first {listed} of {}", listed + chain.left_out)
+    } else {
+        String::new()
+    };
     let mut out = format!(
-        "chain: {} down its calls ({}); logs → search_logs trace:{id}",
-        compact::count(chain.members.len() as i64 - 1, "trace", "traces"),
+        "chain: {} down its calls ({}){cut}; logs → search_logs trace:{id}",
+        compact::count(listed as i64, "trace", "traces"),
         apps.join(", ")
     );
+    out.push_str(&neighbours_lines(chain));
     let profiled = profiled_chain(chain, Kind::Cpu);
     if !profiled.is_empty() {
         let traces: usize = profiled.iter().map(|(_, docs)| docs.len()).sum();
@@ -1182,6 +1277,12 @@ fn chain_section(chain: &Chain, id: &str) -> Option<String> {
             compact::text(&issue, "title"),
             compact::text(&issue, "hint"),
         ));
+        if !cut.is_empty() {
+            out.push_str(&format!(
+                "\n  counted in the first {listed} traces of {}: there are more",
+                listed + chain.left_out
+            ));
+        }
     }
     if !loud.is_empty() {
         let dumps = if loud.iter().any(compact::is_dump) {
@@ -1198,6 +1299,45 @@ fn chain_section(chain: &Chain, id: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// How many of another project's traces in a chain are named, each with its link into that project's console.
+const NEIGHBOUR_TRACES: usize = 3;
+
+/// The traces of a chain that other projects' agents hold, by project: how many, the first few with their link into
+/// that project's console. Empty when the chain stays in this project.
+fn neighbours_lines(chain: &Chain) -> String {
+    let mut projects: Vec<(&str, Vec<&Member>)> = Vec::new();
+    for member in &chain.members[1..] {
+        let Some(project) = member.project.as_deref() else {
+            continue;
+        };
+        match projects.iter_mut().find(|(each, _)| *each == project) {
+            Some((_, members)) => members.push(member),
+            None => projects.push((project, vec![member])),
+        }
+    }
+    let mut out = String::new();
+    for (project, members) in projects {
+        out.push_str(&format!(
+            "\nin project {project}, from its agent: {}",
+            compact::count(members.len() as i64, "trace", "traces")
+        ));
+        for member in members.iter().take(NEIGHBOUR_TRACES) {
+            let link = neighbour_console(member)
+                .and_then(|console| console.trace(member.id(), None, None))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "\n  {}  {} → {link}",
+                member.id(),
+                compact::trace_head(&member.doc)
+            ));
+        }
+        if members.len() > NEIGHBOUR_TRACES {
+            out.push_str(&format!("\n  … {} more", members.len() - NEIGHBOUR_TRACES));
+        }
+    }
+    out
 }
 
 /// The kinds of span that call another service, which answers with a trace when it records them.
@@ -1301,4 +1441,52 @@ fn untraced_section(chain: &Chain, now: i64) -> Option<String> {
         out.push_str(&format!("\n  {host}: {calls}, as {}", names[0]));
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracepanel_store_local::Member;
+
+    fn member(id: &str, project: Option<&str>) -> Member {
+        Member {
+            doc: json!({"id": id, "kind": "http", "name": "GET /authors/1", "start": 0, "duration": 1000,
+                        "status": "ok", "attrs": {"service.name": "api"}, "spans": [], "logs": []}),
+            parent: project.map(|_| 0),
+            via: project.map(|_| "CALL".to_owned()),
+            level: usize::from(project.is_some()),
+            shift: 0,
+            project: project.map(str::to_owned),
+            row: None,
+        }
+    }
+
+    #[test]
+    fn a_cut_chain_says_how_many_it_holds_of_how_many() {
+        let mut chain = Chain {
+            members: vec![
+                member("ROOT", None),
+                member("API1", Some("api")),
+                member("API2", Some("api")),
+            ],
+            capped: true,
+            left_out: 3,
+        };
+
+        let cut = chain_section(&chain, "ROOT").unwrap();
+        chain.left_out = 0;
+        chain.capped = false;
+        let whole = chain_section(&chain, "ROOT").unwrap();
+
+        assert_eq!(
+            cut.lines().next(),
+            Some(
+                "chain: 2 traces down its calls (api), the first 2 of 5; logs → search_logs trace:ROOT"
+            )
+        );
+        assert_eq!(
+            whole.lines().next(),
+            Some("chain: 2 traces down its calls (api); logs → search_logs trace:ROOT")
+        );
+    }
 }
