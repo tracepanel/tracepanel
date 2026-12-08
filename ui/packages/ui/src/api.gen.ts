@@ -797,7 +797,9 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
-        AgentSession: {
+        AgentSession: components["schemas"]["AgentSessionFields"];
+        /** @description A session's own fields, which its detail adds its calls to. */
+        AgentSessionFields: {
             id: string;
             /** @description The client's clientInfo name (claude-code, cursor); empty if it said none. */
             client: string;
@@ -843,7 +845,7 @@ export interface components {
             /** @description The traces it named */
             traces: string[];
         };
-        AgentSessionDetail: components["schemas"]["AgentSession"] & {
+        AgentSessionDetail: components["schemas"]["AgentSessionFields"] & {
             calls: components["schemas"]["AgentCall"][];
             /** @description The traces its calls named that are still stored, by id. */
             traces: {

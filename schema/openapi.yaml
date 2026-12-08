@@ -1003,8 +1003,12 @@ components:
           schema: { $ref: "#/components/schemas/Error" }
   schemas:
     AgentSession:
+      allOf:
+        - $ref: "#/components/schemas/AgentSessionFields"
+      unevaluatedProperties: false
+    AgentSessionFields:
       type: object
-      additionalProperties: false
+      description: A session's own fields, which its detail adds its calls to.
       required: [id, client, client_version, transport, project, started, last_seen, counts]
       properties:
         id: { type: string }
@@ -1053,7 +1057,7 @@ components:
         traces: { type: array, items: { type: string }, description: The traces it named, made or read. }
     AgentSessionDetail:
       allOf:
-        - $ref: "#/components/schemas/AgentSession"
+        - $ref: "#/components/schemas/AgentSessionFields"
         - type: object
           required: [calls, traces]
           properties:
@@ -1062,6 +1066,7 @@ components:
               type: object
               description: The traces its calls named that are still stored, by id.
               additionalProperties: { $ref: "#/components/schemas/TraceSummary" }
+      unevaluatedProperties: false
     Note:
       type: object
       additionalProperties: false
