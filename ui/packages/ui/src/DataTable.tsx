@@ -27,8 +27,18 @@ function classOf<T>(column: DataColumn<T>, item: T): string | undefined {
   return typeof column.className === "function" ? column.className(item) : column.className;
 }
 
-/** An item's cells: one per shown column, then the columns menu's, empty. */
-function Cells<T>({ item, shown, density }: { item: T; shown: readonly DataColumn<T>[]; density: Density }) {
+/** An item's cells: one per shown column, then the columns menu's, empty, where the table has its menu. */
+function Cells<T>({
+  item,
+  shown,
+  density,
+  menu,
+}: {
+  item: T;
+  shown: readonly DataColumn<T>[];
+  density: Density;
+  menu: boolean;
+}) {
   return (
     <>
       {shown.map((column) => (
@@ -39,7 +49,7 @@ function Cells<T>({ item, shown, density }: { item: T; shown: readonly DataColum
           {column.cell(item)}
         </TableCell>
       ))}
-      <TableCell className="p-0" />
+      {menu ? <TableCell className="p-0" /> : null}
     </>
   );
 }
@@ -77,11 +87,12 @@ export function DataTable<T>({
   const density = useBeside() ? "dense" : asked;
   const hiddenHere = useContext(HiddenColumns);
   const columns = hiddenHere ? allColumns.filter((column) => !hiddenHere.has(column.id)) : allColumns;
-  const { ref, columns: arranged, widths } = useColumnWidths(useColumns(table, columns), MENU_REM);
+  // Without its titles there is no columns menu: no column kept empty for it, the room is the columns'.
+  const { ref, columns: arranged, widths } = useColumnWidths(useColumns(table, columns), header ? MENU_REM : 0);
   const shown = arranged.shown;
   const rows: DataRows<T> = {
-    cells: (item) => <Cells item={item} shown={shown} density={density} />,
-    span: shown.length + 1,
+    cells: (item) => <Cells item={item} shown={shown} density={density} menu={header} />,
+    span: shown.length + (header ? 1 : 0),
   };
   return (
     // Clipped, not hidden: a sticky header stays in view as the page scrolls.
@@ -90,13 +101,12 @@ export function DataTable<T>({
         {header ? (
           <ColumnsHeader columns={arranged} widths={widths} />
         ) : (
-          // The widths the titles would set: rows of tables like it line up with theirs.
+          // The widths the titles would set: the rows of tables like it (an agent's steps) line up with theirs.
           <colgroup>
             {shown.map((spec) => {
               const width = widths.get(spec.id);
               return <col key={spec.id} style={width === undefined ? undefined : { width: `${width}px` }} />;
             })}
-            <col className="w-9" />
           </colgroup>
         )}
         <TableBody>{children(rows)}</TableBody>

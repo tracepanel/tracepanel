@@ -5,6 +5,7 @@
 import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { Page } from "@playwright/test";
 import { CONSOLE } from "../agent.ts";
 import { expect, test } from "../fixtures.ts";
 import { McpServer } from "../mcp.ts";
@@ -15,6 +16,15 @@ type Doc = Record<string, unknown>;
 const BEFORE = "01M5AGENTSE2E0000000000001";
 const AFTER = "01M5AGENTSE2E0000000000002";
 const MADE = "01M5AGENTSE2E0000000000003";
+// Paths as long as an app's: a list that cuts them short shows. The request's trace has its path without the query,
+// as the SDKs send it; the seeded ones keep theirs.
+const PRODUCTS = "/agent/catalog/products?category=rain-shell";
+const REQUESTED = "/agent/catalog/products?category=rain-shell&page=2";
+const MADE_PATH = "/agent/catalog/products";
+
+/** A step's trace by its path, as its row's link is named. */
+const named = (path: string, then = "") =>
+  new RegExp(`^GET ${path.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}, 200${then}`);
 
 /** Every time in a trace moved by `delta` µs. */
 function shift(value: unknown, delta: number): unknown {
@@ -27,7 +37,7 @@ function shift(value: unknown, delta: number): unknown {
   );
 }
 
-/** An example of schema/examples as trace `id` on `path`, started at `start` (µs). */
+/** An example of schema/examples as trace `id` on `path` (its route without the query), started at `start` (µs). */
 function example(name: string, id: string, path: string, start: number): Doc {
   const doc = JSON.parse(readFileSync(new URL(`../../../schema/examples/${name}`, import.meta.url), "utf8")) as Doc;
   const moved = shift(doc, start - Number(doc["start"])) as Doc;
@@ -38,7 +48,7 @@ function example(name: string, id: string, path: string, start: number): Doc {
     logs: [],
     id,
     name: `GET ${path}`,
-    attrs: { ...attrs, "http.path": path, "http.route": path },
+    attrs: { ...attrs, "http.path": path, "http.route": path.split("?")[0] },
   };
 }
 
@@ -72,8 +82,8 @@ let shop: Server;
 test.beforeAll(async () => {
   const now = Date.now() * 1000;
   await ingest([
-    example("python-django-n-plus-one.json", BEFORE, "/agent/products", now - 120_000_000),
-    example("python-django-fixed.json", AFTER, "/agent/products", now - 60_000_000),
+    example("python-django-n-plus-one.json", BEFORE, PRODUCTS, now - 120_000_000),
+    example("python-django-fixed.json", AFTER, PRODUCTS, now - 60_000_000),
   ]);
   shop = await app();
   const url = `http://127.0.0.1:${(shop.address() as AddressInfo).port}`;
@@ -83,7 +93,7 @@ test.beforeAll(async () => {
   });
   const call = (name: string, args: Doc) => server.request("tools/call", { name, arguments: args });
   try {
-    await call("request", { path: "/agent/made?page=2" });
+    await call("request", { path: REQUESTED });
     // biome-ignore lint/style/useNamingConvention: the tool's arguments.
     await call("check", { trace: BEFORE, rules: { sql_max: 10, no_new_issues: false } });
     await call("compare_traces", { before: BEFORE, after: AFTER });
@@ -126,8 +136,8 @@ test("a session reads top to bottom: each call a step, with its verdict, traces,
 
   // The request: the trace it left, marked as the agent's, its path without its query (no values).
   const request = steps.nth(0);
-  await expect(request).toContainText("path: /agent/made?…");
-  await expect(request.getByRole("link", { name: /^GET \/agent\/made, 200/ })).toContainText("agent");
+  await expect(request).toContainText("path: /agent/catalog/products?…");
+  await expect(request.getByRole("link", { name: named(MADE_PATH) })).toContainText("agent");
 
   // The check: FAIL, and the rule it broke.
   const check = steps.nth(1);
@@ -157,17 +167,31 @@ test("a session reads top to bottom: each call a step, with its verdict, traces,
   await page.screenshot({ path: info.outputPath("timeline.png"), fullPage: true });
 
   // A step's trace opens its page, with what the agent said of it over its tabs.
-  await report.getByRole("link", { name: /^GET \/agent\/products, 200, 6 ms/ }).click();
+  await report.getByRole("link", { name: named(PRODUCTS, ", 6 ms") }).click();
   await expect(page).toHaveURL(new RegExp(`#/t/${AFTER}`));
   const notes = page.getByRole("region", { name: "Agent notes" });
   await expect(notes.getByRole("listitem")).toHaveText([
     /N\+1 removed with select_related\(\) and prefetch_related\(\)claude-code · \d+[smh] ago/,
-    /Fix N\+1 in the product list: GET \/agent\/products: 151 → 2 SQL, 28 ms → 6 ms, 3 N\+1 fixedreport · /,
+    /Fix N\+1 in the product list: GET \/agent\/catalog\/products\S*: 151 → 2 SQL, 28 ms → 6 ms, 3 N\+1 fixedreport · /,
   ]);
   await page.screenshot({ path: info.outputPath("notes.png") });
   await notes.getByRole("link", { name: "claude-code" }).click();
   await expect(page).toHaveURL(new RegExp(`#/agent/${session}$`));
 });
+
+/** The step traces' names on the page that are cut short: none when each reads whole. */
+async function cutNames(page: Page): Promise<string[]> {
+  const steps = page.getByRole("list", { name: "Session timeline" }).locator(":scope > li");
+  await expect(steps).toHaveCount(5);
+  const rows = steps.getByRole("link", { name: /^GET \/agent\// });
+  await expect(rows.first()).toBeVisible();
+  // Each text of a row's name, and the name's cell: laid out wider than it is shown, it is cut.
+  return rows
+    .locator("td:first-child, td:first-child .truncate, td:first-child .tp-map-text")
+    .evaluateAll((texts) =>
+      texts.filter((text) => text.scrollWidth > text.clientWidth).map((text) => text.textContent ?? ""),
+    );
+}
 
 test("a session in a narrow window keeps its numbers and its traces' paths", async ({ page }) => {
   await page.setViewportSize({ width: 595, height: 900 });
@@ -180,34 +204,31 @@ test("a session in a narrow window keeps its numbers and its traces' paths", asy
     await expect(compare.getByRole("columnheader", { name, exact: true })).toBeVisible();
   }
   await expect(compare.getByRole("row", { name: /SQL queries/ })).toContainText("-99%");
-  // A step's trace says its path whole, not "/…".
-  const path = steps
-    .nth(0)
-    .getByRole("link", { name: /^GET \/agent\/made, 200/ })
-    .getByText("/agent/made");
-  await expect(path).toBeVisible();
-  expect(await path.evaluate((text) => text.scrollWidth <= Math.ceil(text.getBoundingClientRect().width))).toBe(true);
+  // A step's trace: its name and its time, the other columns gone for the name, which has all the rest of the row
+  // (a path longer than that is cut at its end, never to "/…").
+  const made = steps.nth(0).getByRole("link", { name: named(MADE_PATH) });
+  await expect(made).toContainText(/\d+ ms/);
+  const cells = await made.locator("td").evaluateAll((tds) => tds.map((td) => td.getBoundingClientRect().width));
+  expect(cells).toHaveLength(2);
+  expect(cells[0]).toBeGreaterThan(await made.evaluate((row) => row.getBoundingClientRect().width * 0.7));
+  await expect(made.locator("td:first-child .font-mono")).toHaveText(MADE_PATH);
 });
 
-for (const width of [1000, 1920]) {
+for (const width of [760, 1000, 1920]) {
   test(`a session in a ${width} px window keeps its traces' paths whole, the numbers giving way`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.goto(`/#/agent/${session}`);
-    const steps = page.getByRole("list", { name: "Session timeline" }).locator(":scope > li");
-    const paths = steps.getByRole("link", { name: /^GET \/agent\// }).locator(".tp-map-text, .truncate");
 
-    await expect(steps).toHaveCount(5);
-    await expect(paths.first()).toBeVisible();
-    const cut = await paths.evaluateAll((texts) =>
-      texts.filter((text) => text.scrollWidth > text.clientWidth).map((text) => text.textContent),
-    );
-    expect(cut).toEqual([]);
+    expect(await cutNames(page)).toEqual([]);
+    // Its time stays beside it.
+    const steps = page.getByRole("list", { name: "Session timeline" }).locator(":scope > li");
+    await expect(steps.nth(0).getByRole("link", { name: named(MADE_PATH) })).toContainText("ms");
   });
 }
 
 test("the traces an agent made carry its mark; a session's traces are a search away", async ({ page }) => {
   await page.goto("/#/traces?q=by%3Aagent");
-  await expect(page.getByRole("link", { name: /^GET \/agent\/made, 200/ })).toContainText("agent");
+  await expect(page.getByRole("link", { name: named(MADE_PATH) })).toContainText("agent");
 
   await page.goto(`/#/agent/${session}`);
   await page.getByRole("link", { name: "Its traces in Search →" }).click();
