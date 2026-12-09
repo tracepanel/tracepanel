@@ -2,7 +2,7 @@
 // A task a request enqueued a moment ago waits for a worker in the call tree only until its run arrives: the row turns
 // into the run as the agent stores it, within a second or two, not at the page's next refresh (15 s), in the panel
 // and on the console's page.
-import type { FrameLocator, Page } from "@playwright/test";
+import type { FrameLocator, Locator, Page } from "@playwright/test";
 import { CONSOLE } from "../agent.ts";
 import { openApp, panel, pill } from "../app.ts";
 import { expect, test } from "../fixtures.ts";
@@ -63,6 +63,16 @@ function traces(tail: string): { request: object; run: object; id: string } {
         status: "ok",
         attrs: { "task.id": `t-${tail}`, "task.name": "similar" },
       },
+      {
+        id: "q",
+        parent_id: "e",
+        kind: "redis",
+        name: "LPUSH",
+        start: start + 75_200,
+        duration: 300,
+        status: "ok",
+        attrs: { "db.system": "redis", "db.statement": "LPUSH celery" },
+      },
     ],
     links: [],
   };
@@ -97,16 +107,30 @@ function traces(tail: string): { request: object; run: object; id: string } {
   return { request, run, id };
 }
 
+/** The enqueue's rows, in the tree's order: its message sent (LPUSH), then the task, waiting or run. */
+async function underEnqueue(tree: Locator): Promise<string[]> {
+  const rows = await tree.locator(".tp-map-row").allInnerTexts();
+  return rows.flatMap((row) => {
+    if (/LPUSH/.test(row)) return ["LPUSH"];
+    if (/waiting for a worker/.test(row)) return ["waiting"];
+    if (/^task\s/i.test(row.trim()) && /similar/.test(row)) return ["run"];
+    return [];
+  });
+}
+
 async function expectArrives(scope: Page | FrameLocator, run: object): Promise<void> {
   const tree = scope.locator(".tp-map-timed");
 
   await expect(tree.getByText("waiting for a worker…")).toBeVisible();
+  // Where its run will be: after the queue's push, not above it, then below it.
+  expect(await underEnqueue(tree)).toEqual(["LPUSH", "waiting"]);
 
   await ingest(run);
 
   // Before the page's next refresh (every 15 s): the links are asked again while the task waits.
   await expect(tree.getByText("waiting for a worker…")).toBeHidden({ timeout: 4_000 });
   await expect(tree.getByRole("button", { name: /^task\s.*similar/ })).toBeVisible();
+  expect(await underEnqueue(tree)).toEqual(["LPUSH", "run"]);
 }
 
 test("in the panel, a task's run replaces its waiting row as it arrives", async ({ page }) => {

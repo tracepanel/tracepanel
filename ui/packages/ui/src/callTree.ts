@@ -39,8 +39,13 @@ export type SpanNode = Extract<Node, { type: "span" }>;
 /** The trace another app served for a call (or a task's run, `kind: "task"`). */
 export type ServedRun = Extract<Node, { type: "task" }>;
 
+/**
+ * Where a row sits among its siblings: when it started. A task still waiting for a worker sits where its enqueue
+ * ended (its message sent, the queue's LPUSH done), as its run will once it arrives: the row keeps its place.
+ */
 function startOf(node: Node): number {
-  if (node.type === "span" || node.type === "waiting") return node.span.start;
+  if (node.type === "span") return node.span.start;
+  if (node.type === "waiting") return node.span.start + node.span.duration;
   if (node.type === "task") return node.run.start;
   if (node.type === "group") return node.start;
   if (node.type === "log") return node.log.time;
