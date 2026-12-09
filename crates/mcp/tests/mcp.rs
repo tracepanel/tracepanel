@@ -1191,7 +1191,7 @@ hottest paths (outermost first):
   50 ms  25%  sales (reports/views.py:24) → waiting · sleep
   28 ms  14%  sales (reports/views.py:24)
   2 ms  1%  sales (reports/views.py:24) → GC
-  1 ms  1%  sales (reports/views.py:24) → build_cards (reports/cards.py:40) → GC"
+  1 ms  <1%  sales (reports/views.py:24) → build_cards (reports/cards.py:40) → GC"
                 .to_owned(),
             false
         )

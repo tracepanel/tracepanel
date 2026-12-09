@@ -37,6 +37,8 @@ pub(crate) struct Split {
     pub(crate) of: String,
     pub(crate) windows: Option<Windows>,
     /// Its time (µs): its shares' added up; and written at the split's step, as its shares are.
+    // Said as `time`; the number itself is the shared cases'.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) total: f64,
     pub(crate) time: String,
     /// Largest first, waiting last; none with no time.
