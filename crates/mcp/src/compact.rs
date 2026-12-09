@@ -1119,12 +1119,14 @@ pub(crate) fn compare(before: &Value, after: &Value) -> (String, Value) {
             after_db
         ),
     ];
-    if text(before, "status") != text(after, "status") {
-        out.push(format!(
-            "status: {} → {}",
-            text(before, "status"),
-            text(after, "status")
-        ));
+    // The status a person reads: the HTTP status, else the trace's.
+    let status = |doc: &Value| {
+        doc["attrs"]["http.status_code"]
+            .as_i64()
+            .map_or_else(|| text(doc, "status").to_owned(), |code| code.to_string())
+    };
+    if status(before) != status(after) {
+        out.push(format!("status: {} → {}", status(before), status(after)));
     }
 
     let issues = |doc: &Value| -> Vec<(String, String, Value)> {
@@ -1212,6 +1214,7 @@ pub(crate) fn compare(before: &Value, after: &Value) -> (String, Value) {
         serde_json::json!({
             "id": text(doc, "id"), "duration_us": int(doc, "duration"), "sql": sql,
             "status": text(doc, "status"),
+            "http_status": doc["attrs"]["http.status_code"].as_i64(),
             "issues": doc.get("issues").and_then(Value::as_array).map_or(0, Vec::len),
         })
     };

@@ -138,6 +138,9 @@ test("a session reads top to bottom: each call a step, with its verdict, traces,
   const compare = steps.nth(2);
   await expect(compare).toContainText("151 → 2 SQL");
   await expect(compare.getByRole("row", { name: /SQL queries/ })).toContainText("-99%");
+  // The status as the terminal says it, the issues as counts: never a percent of them.
+  await expect(compare.getByRole("row", { name: /Status/ })).toHaveText(/^Status\s*200\s*200\s*$/);
+  await expect(compare.getByRole("row", { name: /Issues/ })).toHaveText(/^Issues\s*3\s*0\s*3 fixed$/);
   // At 1440 px the page's column has room for every number: Change stays.
   await expect(compare.getByRole("columnheader", { name: "Change", exact: true })).toBeVisible();
 

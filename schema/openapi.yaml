@@ -1051,9 +1051,9 @@ components:
           type: [object, "null"]
           description: >-
             What the page draws of it: a request's `method` and `status`; a check's `endpoints` (as check's
-            structuredContent); compare_traces' `before` and `after`; a report's `title`, `endpoint`, `before`,
-            `after`, `issues` (fixed, new, still: counts) and `files` (report, before, after: paths for
-            /agent/files/).
+            structuredContent); compare_traces' `before`, `after` and `issues` (fixed, new, still: counts); a
+            report's `title`, `endpoint`, `before`, `after`, `issues` (as compare_traces') and `files` (report,
+            before, after: paths for /agent/files/).
         traces: { type: array, items: { type: string }, description: The traces it named, made or read. }
     AgentSessionDetail:
       allOf:

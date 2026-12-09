@@ -323,7 +323,12 @@ fn summed_up(
                 &structured["after"],
                 &structured["issues"],
             );
-            call.detail = json!({"before": structured["before"], "after": structured["after"]});
+            let count = |list: &str| structured["issues"][list].as_array().map_or(0, Vec::len);
+            call.detail = json!({
+                "before": structured["before"],
+                "after": structured["after"],
+                "issues": {"fixed": count("fixed"), "new": count("new"), "still": count("still")},
+            });
             call.read.extend(id("before"));
             call.read.extend(id("after"));
         }

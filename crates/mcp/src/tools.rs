@@ -309,9 +309,10 @@ fn output_schema(name: &str) -> Option<Value> {
         "type": "object",
         "properties": {
             "id": {"type": "string"}, "duration_us": {"type": "integer"}, "sql": {"type": "integer"},
-            "status": {"type": "string"}, "issues": {"type": "integer"}, "console_url": link,
+            "status": {"type": "string"}, "http_status": {"type": ["integer", "null"]},
+            "issues": {"type": "integer"}, "console_url": link,
         },
-        "required": ["id", "duration_us", "sql", "status", "issues", "console_url"],
+        "required": ["id", "duration_us", "sql", "status", "http_status", "issues", "console_url"],
     });
     Some(match name {
         "find_traces" => json!({
