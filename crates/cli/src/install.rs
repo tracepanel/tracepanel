@@ -686,17 +686,32 @@ pub fn block_uninstall(text: &str) -> Result<Removal, String> {
     })
 }
 
-/// The clients whose files the project has, with the file that told.
+/// The clients whose files the project has, with the file that told. An instruction file with nothing but the
+/// block an install wrote tells nothing: without that, a second run would read the `AGENTS.md` the first one made
+/// as a sign of Codex.
 fn detect(root: &Path) -> Vec<(Client, &'static str)> {
     ALL.iter()
         .filter_map(|client| {
             let sign = client
                 .signs()
                 .iter()
-                .find(|sign| root.join(sign).exists())?;
+                .find(|sign| is_sign(&root.join(sign)))?;
             Some((*client, *sign))
         })
         .collect()
+}
+
+fn is_sign(path: &Path) -> bool {
+    if path.extension().is_none_or(|extension| extension != "md") || !path.is_file() {
+        return path.exists();
+    }
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    match find_block(&text) {
+        Ok(Some((start, end))) => !format!("{}{}", &text[..start], &text[end..])
+            .trim()
+            .is_empty(),
+        _ => true,
+    }
 }
 
 fn read(path: &Path) -> Result<Option<String>, String> {
