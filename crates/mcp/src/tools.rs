@@ -202,7 +202,7 @@ pub(crate) fn list() -> Value {
         (
             "baseline_save",
             "Save a baseline",
-            "Keeps each endpoint's p50 time, SQL per call and issues, from its latest 10 traces the query finds, \
+            "Keeps each endpoint's p50 time, most SQL and issues, from its latest 10 traces the query finds, \
              in the store's directory (.tracepanel/baseline.json, not in git); check then compares with it. Save it \
              before a change, right after making the requests, check after.",
             json!({"query": query("Which traces; empty for all.")}),

@@ -1998,10 +1998,10 @@ async fn check_against_the_budgets_and_the_baseline() {
         saved,
         format!(
             "baseline saved to {}: 1 endpoint from 1 trace
-GET / · 1 call · p50 28 ms · 151 SQL per call · 3 issues
+GET / · 1 call · p50 28 ms · 151 SQL · 3 issues
 
-check compares with it: slower than 2× its p50 (and by 50 ms), more SQL per call, issues it doesn't list. Save \
-it again to move it.",
+check compares with it: slower than 2× its p50 (and by 50 ms, profiled requests left out), more SQL than its \
+most, issues it doesn't list. Save it again to move it.",
             dir.join("baseline.json").display()
         )
     );
@@ -2061,13 +2061,115 @@ async fn a_baseline_takes_each_endpoints_latest_traces() {
         format!(
             "baseline saved to {}: 1 endpoint from 10 traces (each endpoint's latest 10: older ones may be of code \
 that has changed since)
-GET / · the latest 10 of 11 calls · p50 6 ms · 2 SQL per call · 0 issues
+GET / · the latest 10 of 11 calls · p50 6 ms · 2 SQL · 0 issues
 
-check compares with it: slower than 2× its p50 (and by 50 ms), more SQL per call, issues it doesn't list. Save \
-it again to move it.",
+check compares with it: slower than 2× its p50 (and by 50 ms, profiled requests left out), more SQL than its \
+most, issues it doesn't list. Save it again to move it.",
             dir.join("baseline.json").display()
         )
     );
+}
+
+/// Saved, then checked with nothing changed: it passes. An error the baseline has is no new issue, an endpoint whose
+/// SQL varies is held to the most it made, and a profiled request (slower for it) isn't held to the time: the newest
+/// one that wasn't is.
+#[tokio::test]
+async fn a_baseline_checked_right_after_passes() {
+    // GET / four times, its SQL 2, 2, 3, then 4 in a profiled request 50 times as slow.
+    let request = |id: &str, after_s: i64, sql: usize, profiled: bool| {
+        let mut doc = fixed_root(id);
+        let shift = after_s * 1_000_000;
+        doc["start"] = json!(doc["start"].as_i64().unwrap() + shift);
+        let spans = doc["spans"].as_array_mut().unwrap();
+        for span in spans.iter_mut() {
+            span["start"] = json!(span["start"].as_i64().unwrap() + shift);
+        }
+        let query = spans
+            .iter()
+            .find(|span| span["kind"] == "sql")
+            .unwrap()
+            .clone();
+        for more in 2..sql {
+            let mut extra = query.clone();
+            extra["id"] = json!(format!("{id}-sql{more}"));
+            spans.push(extra);
+        }
+        for log in doc["logs"].as_array_mut().unwrap() {
+            log["time"] = json!(log["time"].as_i64().unwrap() + shift);
+        }
+        if profiled {
+            doc["duration"] = json!(doc["duration"].as_i64().unwrap() * 50);
+            doc["spans"][0]["duration"] = doc["duration"].clone();
+            doc["profile"] = quick_profile();
+        }
+        doc
+    };
+    let profiled = "01M4GPC1ESW50X1ZHJJ3ZNP7P4";
+    let docs = [
+        example("python-django-error.json"),
+        request("01M4GPC1ESW50X1ZHJJ3ZNP7P1", 1, 2, false),
+        request("01M4GPC1ESW50X1ZHJJ3ZNP7P2", 2, 2, false),
+        request("01M4GPC1ESW50X1ZHJJ3ZNP7P3", 3, 3, false),
+        request(profiled, 4, 4, true),
+    ];
+    let dir = project("baseline-right-after", &[], &docs);
+    let server = Server::new(dir.clone(), false);
+
+    let (saved, _) = tool(&server, "baseline_save", json!({})).await;
+    let checked = tool_result(&server, "check", json!({})).await;
+    let baseline: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("baseline.json")).unwrap()).unwrap();
+
+    assert_eq!(
+        saved,
+        format!(
+            "baseline saved to {}: 2 endpoints from 5 traces
+GET / · 4 calls · p50 6 ms · 2–4 SQL · 1 issue
+GET /error/ · 1 call · p50 29 ms · 1 SQL · 1 issue
+
+check compares with it: slower than 2× its p50 (and by 50 ms, profiled requests left out), more SQL than its \
+most, issues it doesn't list. Save it again to move it.",
+            dir.join("baseline.json").display()
+        )
+    );
+    assert_eq!(
+        baseline["endpoints"]["GET /error/"]["issues"],
+        json!([{"fingerprint": baseline["endpoints"]["GET /error/"]["issues"][0]["fingerprint"], "kind": "error",
+                "title": "ZeroDivisionError: division by zero", "culprit": "blog/views.py:79 in error"}])
+    );
+    assert_eq!(
+        (
+            &baseline["endpoints"]["GET /"]["sql_min"],
+            &baseline["endpoints"]["GET /"]["sql_max"]
+        ),
+        (&json!(2), &json!(4))
+    );
+
+    assert_eq!(
+        checked["content"][0]["text"],
+        format!(
+            "PASS  2 endpoints
+
+{profiled}  GET / → 200 · 302 ms · 4 SQL (0.4 ms · 1 ms added up) · view blog.views.post_list_fixed
+  ok   no errors
+  ok   no new issues (0 fixed, 1 still there, vs the baseline)
+  ok   time 6 ms (baseline 6 ms, +0%) · of 01M4GPC1ESW50X1ZHJJ3ZNP7P3, the newest not profiled: profiling slows a \
+request
+  ok   sql 4 (baseline 2–4, +0%)
+
+01M4GPC3BF07PDY3T2QJEPN5YZ  GET /error/ → 500 · 29 ms · 1 SQL (54 µs) · view blog.views.error
+  info error: 500 · ZeroDivisionError: division by zero at blog/views.py:79 in error · the baseline has it too
+  ok   no new issues (0 fixed, 1 still there, vs the baseline)
+  ok   time 29 ms (baseline 29 ms, +0%)
+  ok   sql 1 (baseline 1, +0%)
+
+rules: no errors, no new issues; no budgets ([budgets] in tracepanel.toml); baseline {}
+
+{NOT_RUNNING}",
+            dir.join("baseline.json").display()
+        )
+    );
+    assert_eq!(checked["structuredContent"]["verdict"], "PASS");
 }
 
 #[tokio::test]
