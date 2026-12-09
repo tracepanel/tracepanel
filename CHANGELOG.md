@@ -57,7 +57,7 @@
 
 - A chain of calls through three projects, each with its own agent, is
   followed to the end in the console and MCP, not one project deep. An agent
-  that stopped is said, not its calls "not traced".
+  that stopped is said by each MCP server for 10 minutes, not "not traced".
 - A second `mcp install` changes nothing: the `AGENTS.md` it wrote no longer
   reads as Codex's, which added `.codex/config.toml`.
 - MCP says when only an older agent's store is there, and that agent runs.
