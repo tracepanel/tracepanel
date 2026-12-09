@@ -2265,6 +2265,7 @@ dependencies = [
  "base64",
  "flate2",
  "jsonschema",
+ "libc",
  "mime_guess",
  "rusqlite",
  "rust-embed",

@@ -38,7 +38,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tracepanel_store_local::{Calls, Chain, Neighbours, Reader, Remote, ServedCalls};
+use tracepanel_store_local::{Calls, Chain, Neighbours, Reader, Remote, ServedCalls, Unanswered};
 
 const INSTRUCTIONS: &str = "Tracepanel records what the app does on each request, task and command: SQL, errors, \
     logs, timings; and finds issues in it (N+1 and duplicate queries, slow queries, long transactions, exceptions) \
@@ -124,8 +124,8 @@ impl Server {
         self.reader.chain(id, whole, &|calls| self.served(calls))
     }
 
-    /// The other projects' agents asked since `since` that didn't answer in time: (project, console).
-    pub(crate) fn silent_since(&self, since: std::time::Instant) -> Vec<(String, String)> {
+    /// The other projects' agents to be asked since `since` that didn't answer.
+    pub(crate) fn silent_since(&self, since: std::time::Instant) -> Vec<Unanswered> {
         self.neighbours
             .as_ref()
             .map(|neighbours| neighbours.silent_since(since))

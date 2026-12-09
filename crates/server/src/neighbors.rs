@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tracepanel_store_local::{
-    CHAIN_ASK_TIME, CHAIN_LEVELS, Calls, Reader, Served, ServedCalls, W3cCall,
+    CHAIN_ASK_TIME, CHAIN_LEVELS, Calls, Reader, Served, ServedCalls, Unanswered, W3cCall,
 };
 
 /// The file in a store's directory that says where its agent takes OTLP/HTTP (`http://HOST:PORT`), while it does.
@@ -24,6 +24,10 @@ const ASK_TIMEOUT: Duration = Duration::from_millis(400);
 /// How long a neighbour that didn't answer in time is left out before it is asked again: a hung agent slows one
 /// answer, not each.
 const SILENT_FOR: Duration = Duration::from_secs(10);
+
+/// How long a neighbour found stopped is said with the answers that would have asked it: its app may be restarted
+/// in a moment, or be stopped for good.
+const STOPPED_FOR: Duration = Duration::from_secs(600);
 
 /// This agent's entry in the registry, removed when it goes.
 pub struct Registration {
@@ -91,45 +95,76 @@ pub fn register(dir: &Path, console: &str, token: &str) -> std::io::Result<Regis
     Ok(Registration { path })
 }
 
-/// The other agents registered; one whose console doesn't answer has gone (killed, its entry left) and is dropped.
+/// The other agents registered; one that has gone (killed, its entry left) is dropped.
 pub fn neighbours(own_console: &str) -> Vec<Neighbour> {
-    registered(&|neighbour| neighbour.console == own_console)
+    registered(&|neighbour| neighbour.console == own_console).0
 }
 
-/// The agents registered but those `own` says are this one; one whose console doesn't answer has gone and is dropped.
-fn registered(own: &dyn Fn(&Neighbour) -> bool) -> Vec<Neighbour> {
+/// The agents registered but those `own` says are this one, and those that have gone: their process no longer runs
+/// (another program may hold their port by now), or their console doesn't take a connection. Those gone are dropped
+/// from the registry.
+fn registered(own: &dyn Fn(&Neighbour) -> bool) -> (Vec<Neighbour>, Vec<Neighbour>) {
+    let (mut live, mut gone) = (Vec::new(), Vec::new());
     let Some(registry) = registry() else {
-        return Vec::new();
+        return (live, gone);
     };
     let Ok(entries) = std::fs::read_dir(&registry) else {
-        return Vec::new();
+        return (live, gone);
     };
-    entries
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "json")
-        })
-        .filter_map(|entry| {
-            let text = std::fs::read_to_string(entry.path()).ok()?;
-            let value: Value = serde_json::from_str(&text).ok()?;
-            let neighbour = Neighbour {
-                dir: value["dir"].as_str()?.to_owned(),
-                console: value["console"].as_str()?.to_owned(),
-                token: value["token"].as_str()?.to_owned(),
-            };
-            if own(&neighbour) {
-                return None;
-            }
-            if !answers(&neighbour.console) {
-                let _ = std::fs::remove_file(entry.path());
-                return None;
-            }
-            Some(neighbour)
-        })
-        .collect()
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let Some((neighbour, pid)) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| entry_of(&text))
+        else {
+            continue;
+        };
+        if own(&neighbour) {
+            continue;
+        }
+        if pid.is_some_and(|pid| !running(pid)) || !answers(&neighbour.console) {
+            let _ = std::fs::remove_file(&path);
+            gone.push(neighbour);
+            continue;
+        }
+        live.push(neighbour);
+    }
+    (live, gone)
+}
+
+/// A registry entry: the neighbour, and its process's id.
+fn entry_of(text: &str) -> Option<(Neighbour, Option<u32>)> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    let neighbour = Neighbour {
+        dir: value["dir"].as_str()?.to_owned(),
+        console: value["console"].as_str()?.to_owned(),
+        token: value["token"].as_str()?.to_owned(),
+    };
+    let pid = value["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok());
+    Some((neighbour, pid))
+}
+
+/// Whether a process runs with this id: one of another user's runs too. Where that can't be told, it is taken to.
+fn running(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return true;
+        };
+        // SAFETY: signal 0 sends nothing; it only checks that the process exists.
+        let sent = unsafe { libc::kill(pid, 0) };
+        sent == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 /// Whether a console's port takes a connection: a gone agent's doesn't.
@@ -183,18 +218,21 @@ enum Own {
     Store(PathBuf),
 }
 
-/// A neighbour that didn't answer in time: its project, its console, when it last didn't and when it was last left
-/// out for it.
+/// A neighbour that didn't answer: its project, its console, when it last didn't and when it was last left out for
+/// it; `stopped`: it has gone (dropped from the registry), else it didn't answer in time.
 struct Silent {
     project: String,
     console: String,
+    store: PathBuf,
     failed: Instant,
     skipped: Option<Instant>,
+    stopped: bool,
 }
 
 /// Asks the other agents on this machine for the traces that served calls no trace here answered: the one way the
 /// console and the MCP server follow a chain of calls into another project. A neighbour that doesn't answer in time
-/// is left out for a while (`SILENT_FOR`), and said (`silent_since`).
+/// is left out for a while (`SILENT_FOR`), and said (`silent_since`); one that has stopped is said for longer
+/// (`STOPPED_FOR`), with each answer that would have asked it, until it is back.
 pub struct Asking {
     own: Own,
     silent: Mutex<HashMap<String, Silent>>,
@@ -232,7 +270,8 @@ impl Asking {
         if calls.is_empty() {
             return Vec::new();
         }
-        let neighbours = registered(&|neighbour| self.is_own(neighbour));
+        let (neighbours, gone) = registered(&|neighbour| self.is_own(neighbour));
+        self.stopped(&neighbours, &gone);
         calls
             .iter()
             .filter_map(|(w3c_trace, w3c_span, span)| {
@@ -318,8 +357,42 @@ impl Asking {
                 Silent {
                     project: project(&neighbour.dir),
                     console: neighbour.console.clone(),
+                    store: canonical(Path::new(&neighbour.dir)),
                     failed: Instant::now(),
                     skipped: None,
+                    stopped: false,
+                },
+            );
+        }
+    }
+
+    /// The neighbours found gone as the agents are asked, and those found so before (`STOPPED_FOR`), said with this
+    /// answer; one registered again for its store (`live`) is back.
+    fn stopped(&self, live: &[Neighbour], gone: &[Neighbour]) {
+        let Ok(mut silent) = self.silent.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        let back: HashSet<PathBuf> = live
+            .iter()
+            .map(|neighbour| canonical(Path::new(&neighbour.dir)))
+            .collect();
+        silent.retain(|_, entry| {
+            !entry.stopped || (entry.failed.elapsed() < STOPPED_FOR && !back.contains(&entry.store))
+        });
+        for entry in silent.values_mut().filter(|entry| entry.stopped) {
+            entry.skipped = Some(now);
+        }
+        for neighbour in gone {
+            silent.insert(
+                neighbour.console.clone(),
+                Silent {
+                    project: project(&neighbour.dir),
+                    console: neighbour.console.clone(),
+                    store: canonical(Path::new(&neighbour.dir)),
+                    failed: now,
+                    skipped: None,
+                    stopped: true,
                 },
             );
         }
@@ -369,14 +442,18 @@ impl tracepanel_store_local::Neighbours for Asking {
             .collect())
     }
 
-    fn silent_since(&self, since: Instant) -> Vec<(String, String)> {
+    fn silent_since(&self, since: Instant) -> Vec<Unanswered> {
         let Ok(silent) = self.silent.lock() else {
             return Vec::new();
         };
-        let mut said: Vec<(String, String)> = silent
+        let mut said: Vec<Unanswered> = silent
             .values()
             .filter(|entry| entry.failed >= since || entry.skipped.is_some_and(|at| at >= since))
-            .map(|entry| (entry.project.clone(), entry.console.clone()))
+            .map(|entry| Unanswered {
+                project: entry.project.clone(),
+                console: entry.console.clone(),
+                stopped: entry.stopped,
+            })
             .collect();
         said.sort();
         said

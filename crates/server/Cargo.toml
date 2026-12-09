@@ -24,6 +24,10 @@ tokio.workspace = true
 # Asks the agents of other projects on this machine (neighbors.rs): plain HTTP to 127.0.0.1, no TLS.
 ureq = { version = "3.4.2", default-features = false, features = ["json"] }
 
+[target.'cfg(unix)'.dependencies]
+# Whether a registered neighbour's process still runs (neighbors.rs): kill(pid, 0).
+libc = "0.2"
+
 [dev-dependencies]
 jsonschema = { version = "0.58.6", default-features = false }
 rusqlite.workspace = true

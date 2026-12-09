@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tracepanel_store_local::{
-    Chain, Member, ReadError, Selection, call_summary, chain_issues, log_summary, search,
+    Chain, Member, ReadError, Selection, Unanswered, call_summary, chain_issues, log_summary,
+    search,
 };
 
 const SEARCH: &str = "Search: free text and filters, e.g. `route:/api/* status>=500`, `has:n+1 duration>200ms`, \
@@ -535,20 +536,29 @@ pub(crate) fn call(
     }))
 }
 
-/// The answer saying which other projects' agents didn't answer in time, their traces left out of the chain: before
-/// its console link, which ends it.
-fn with_silent(mut answer: String, silent: &[(String, String)]) -> String {
-    if silent.is_empty() {
-        return answer;
+/// The answer saying which other projects' agents didn't answer, their traces left out of the chain: those that
+/// have stopped, then those that didn't in time; before its console link, which ends it.
+fn with_silent(mut answer: String, silent: &[Unanswered]) -> String {
+    let agents = |stopped: bool| {
+        let agents: Vec<String> = silent
+            .iter()
+            .filter(|agent| agent.stopped == stopped)
+            .map(|agent| format!("{} ({})", agent.project, agent.console))
+            .collect();
+        (!agents.is_empty()).then(|| agents.join(", "))
+    };
+    let mut note = String::new();
+    if let Some(agents) = agents(true) {
+        note.push_str(&format!(
+            "\nnote: the agent of {agents} didn't answer: it has stopped, and its traces down the chain are left \
+             out until its app runs again"
+        ));
     }
-    let agents: Vec<String> = silent
-        .iter()
-        .map(|(project, console)| format!("{project} ({console})"))
-        .collect();
-    let note = format!(
-        "\nnote: the agent of {} didn't answer in time: its traces down the chain are left out",
-        agents.join(", ")
-    );
+    if let Some(agents) = agents(false) {
+        note.push_str(&format!(
+            "\nnote: the agent of {agents} didn't answer in time: its traces down the chain are left out"
+        ));
+    }
     let at = answer.rfind("\n\nconsole").unwrap_or(answer.len());
     answer.insert_str(at, &note);
     answer
@@ -740,12 +750,15 @@ fn shown(server: &Server, doc: &Value, focus: Focus) -> Result<String, Refusal> 
         search::now_us(),
         &|id| document(server, id).ok(),
     );
+    let asked = Instant::now();
     let chain = server.chain(compact::text(doc, "id"), true)?;
+    // An agent that didn't answer may have the traces of calls none answered: they aren't said untraced.
+    let unanswered = !server.silent_since(asked).is_empty();
     if let Some(chain) = &chain {
         if let Some(section) = chain_section(chain, compact::text(doc, "id")) {
             answer.push_str(&format!("\n\n{section}"));
         }
-        if let Some(section) = untraced_section(chain, search::now_us()) {
+        if let Some(section) = untraced_section(chain, search::now_us()).filter(|_| !unanswered) {
             answer.push_str(&format!("\n\n{section}"));
         }
     }

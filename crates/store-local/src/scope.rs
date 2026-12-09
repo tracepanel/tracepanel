@@ -140,8 +140,17 @@ pub type Remote<'a> = &'a dyn Fn(Calls) -> ServedCalls;
 pub trait Neighbours: Send + Sync {
     /// Their traces for these calls (what a `Remote` answers).
     fn served(&self, reader: &Reader, calls: Calls) -> ServedCalls;
-    /// The projects whose agent was to be asked since `since` and didn't answer in time, with their consoles.
-    fn silent_since(&self, since: std::time::Instant) -> Vec<(String, String)>;
+    /// The projects whose agent was to be asked since `since` and didn't answer, with their consoles.
+    fn silent_since(&self, since: std::time::Instant) -> Vec<Unanswered>;
+}
+
+/// Another project's agent that was to be asked and didn't answer: its traces down a chain are left out.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Unanswered {
+    pub project: String,
+    pub console: String,
+    /// It has stopped (its process is gone, its console closed), rather than not answering in time.
+    pub stopped: bool,
 }
 
 /// What `Remote` answers: a failed read of the store fails the chain, it doesn't look like no calls.
