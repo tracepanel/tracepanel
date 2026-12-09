@@ -2521,3 +2521,33 @@ body {
     font-size: 0;
   }
 }
+
+/* The tree as narrow as a phone's (a panel in a narrow window or docked narrow, with a mouse too): laid out as on a
+   phone, so its names read. The marks' columns as wide as what they hold, a request's or a call's status its dot, the
+   root's marks giving way before its path. */
+@container map-rows (max-width: 30rem) {
+  .panel-wf .tp-map-row:not(.tp-record):not([data-root]) > .tp-map-name > .tp-map-chips {
+    width: auto;
+    margin-right: 0;
+  }
+  .panel-wf .tp-map-row:not(.tp-record) .tp-map-slot:is([data-slot="status"], [data-slot="logs"]) {
+    width: auto;
+  }
+  .tp-map-row > .tp-map-name > .tp-map-lead,
+  .tp-map-row[data-root] > .tp-map-name > .tp-map-text {
+    flex-shrink: 1;
+  }
+  :is(.panel-wf, :root) .tp-map-row[data-root] > .tp-map-name > .tp-map-chips,
+  :is(.panel-wf, :root) .tp-map-row > .tp-map-name:has(> .tp-map-lead) > .tp-map-chips {
+    flex: 0 100000 auto;
+  }
+  .tp-map-row[data-root] > .tp-map-name > .tp-map-chips .tp-record-marks {
+    display: contents;
+  }
+  .tp-map-row:not(.tp-record) .tp-status {
+    gap: 0;
+    padding: 0.25rem;
+    background: none;
+    font-size: 0;
+  }
+}

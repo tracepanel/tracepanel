@@ -1,7 +1,7 @@
 // The console and the panel on a phone: every page within the screen, its lists keeping their names, the trace's
 // tabs reached by touch, the panel opened and closed with a tap.
 import type { Page } from "@playwright/test";
-import { laidOut, openApp, panel, pill, traceId } from "../app.ts";
+import { laidOut, openApp, panel, pill, traceId, unreadNames } from "../app.ts";
 import { expect, test } from "../fixtures.ts";
 
 /** What sticks out past the screen's right edge, as nothing on a page may: the page itself, or its main column. */
@@ -162,4 +162,7 @@ test("the panel's request row on a phone keeps its path whole: the status is its
   expect(cut).toBe(false);
   // Read out still, though only its dot shows.
   await expect(root.locator(".tp-status")).toHaveText("200");
+  // Its calls' names read too, beside their marks: the queries, the HTTP calls' hosts and paths.
+  await expect(panel(page).locator(".panel-wf .tp-map-row").filter({ hasText: "127.0.0.1/rates" })).toHaveCount(2);
+  expect(await unreadNames(panel(page).locator(".panel-wf .tp-map-row"))).toEqual([]);
 });

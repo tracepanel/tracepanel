@@ -1,7 +1,7 @@
 // A page of an app with the widget, served on the console's origin (as an app's dev server serves the console): its
 // own load, and the calls it makes to its API, answered with the headers an SDK puts on them and the ids of real
 // traces in the agent, so the panel opens them.
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import { CONSOLE } from "./agent.ts";
 
 /** An answer of the page's API, as an SDK sends it: its status, its trace, what Server-Timing says. */
@@ -159,6 +159,21 @@ export const pill = (page: Page) => page.getByRole("button", { name: /^tracepane
 
 /** The panel the pill opens, in its frame. */
 export const panel = (page: Page) => page.frameLocator("iframe");
+
+/**
+ * The call tree's names too narrow to read, as the rows show them: each that is cut to fewer than `least` px of its
+ * text (a "GET …", a "SELECT…"), by its whole text. None when every name reads.
+ */
+export async function unreadNames(rows: Locator, least = 96): Promise<string[]> {
+  return rows.locator(".tp-map-name .tp-map-text").evaluateAll(
+    (texts, least) =>
+      texts.flatMap((text) => {
+        const shown = Math.min(text.clientWidth, text.scrollWidth);
+        return text.scrollWidth > text.clientWidth && shown < least ? [text.textContent ?? ""] : [];
+      }),
+    least,
+  );
+}
 
 /** The panel's list: the tab's records, the newest first, the open one as its call tree. */
 export const panelList = (page: Page) =>
