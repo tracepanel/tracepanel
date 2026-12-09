@@ -177,9 +177,10 @@ pub(crate) fn list() -> Value {
             "check",
             "Check traces",
             "A verdict: PASS or FAIL, then a line per rule with its numbers (`sql 74 > 10 (budget GET /api/*)`, \
-             `new issue: N+1 … at shop/api.py:40`, `time 182 ms (baseline 31 ms, +487%)`). The rules: `rules` when \
-             given; else the project's budgets ([budgets] in tracepanel.toml: sql_max, time_max_ms, no_new_issues, \
-             no_errors by endpoint or task pattern) and the baseline (baseline_save); always no errors and no new \
+             `new issue: N+1 … at shop/api.py:40`, `time 182 ms (baseline 31 ms, +487%)`, `sql 13 (baseline 9–16)`: SQL \
+             within the baseline's range, a percent only over its most). The rules: `rules` when given; else the \
+             project's budgets ([budgets] in tracepanel.toml: sql_max, time_max_ms, no_new_issues, no_errors by \
+             endpoint or task pattern) and the baseline (baseline_save); always no errors and no new \
              issues unless set false. New is against the baseline, else the endpoint's previous trace. With query: \
              the newest trace of each endpoint or task it finds.",
             json!({

@@ -2155,7 +2155,7 @@ most, issues it doesn't list. Save it again to move it.",
   ok   no new issues (0 fixed, 1 still there, vs the baseline)
   ok   time 6 ms (baseline 6 ms, +0%) · of 01M4GPC1ESW50X1ZHJJ3ZNP7P3, the newest not profiled: profiling slows a \
 request
-  ok   sql 4 (baseline 2–4, +0%)
+  ok   sql 4 (baseline 2–4)
 
 01M4GPC3BF07PDY3T2QJEPN5YZ  GET /error/ → 500 · 29 ms · 1 SQL (54 µs) · view blog.views.error
   info error: 500 · ZeroDivisionError: division by zero at blog/views.py:79 in error · the baseline has it too
