@@ -5,7 +5,7 @@ export { CallsList } from "./CallsList";
 export { CallsChart, Histogram, LatencyChart, LogsChart, Stat, StatGrid } from "./Charts";
 export * from "./CopyButton";
 export { FILTERS, filterColor, kindColor } from "./callTree";
-export { type DataColumn, type DataRows, DataTable } from "./DataTable";
+export { type DataColumn, type DataRows, DataTable, HiddenColumns } from "./DataTable";
 export { ErrorView } from "./ErrorView";
 export * from "./ExplainView";
 export { ago, dayTime, duration, isSlow, slowFrom, slowRuleOf, type Tone, tone } from "./format";

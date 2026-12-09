@@ -10,6 +10,7 @@ import {
   dayTime,
   duration,
   Empty,
+  HiddenColumns,
   type TraceSummary,
 } from "@tracepanel/ui";
 import { cn } from "@tracepanel/ui/lib/utils";
@@ -18,6 +19,7 @@ import { type ReactNode, useCallback } from "react";
 import { useLatch, useSearch } from "./data";
 import { EmptyPage, PageShell } from "./EmptyPage";
 import { usePaintWhen } from "./firstPaint";
+import { useMedia } from "./hooks";
 import { RefreshControl } from "./refresh";
 import { href, traceHref } from "./routes";
 import { pageMeta } from "./sections";
@@ -375,6 +377,8 @@ function StepDetail({ call, session, source }: { call: AgentCall; session: Agent
 
 /** The traces a step named, as every list shows a trace; those gone, said so. */
 function StepTraces({ call, traces }: { call: AgentCall; traces: AgentSessionDetail["traces"] }) {
+  // On a phone the name keeps the room: the time stays, when it ran is the step's own time beside it.
+  const narrow = useMedia("(max-width: 40rem)");
   const ids = [...new Set(call.traces)];
   if (!ids.length) return null;
   const stored = ids.flatMap((id) => (traces[id] ? [traces[id] as TraceSummary] : []));
@@ -382,13 +386,15 @@ function StepTraces({ call, traces }: { call: AgentCall; traces: AgentSessionDet
   return (
     <div className="grid gap-1.5">
       {stored.length ? (
-        <TracesTable
-          table="agent:traces"
-          items={stored}
-          selectedId={null}
-          hrefFor={(id) => traceHref(id)}
-          header={false}
-        />
+        <HiddenColumns.Provider value={narrow ? NARROW_HIDDEN : null}>
+          <TracesTable
+            table="agent:traces"
+            items={stored}
+            selectedId={null}
+            hrefFor={(id) => traceHref(id)}
+            header={false}
+          />
+        </HiddenColumns.Provider>
       ) : null}
       {gone.map((id) => (
         <p key={id} className="text-sm text-muted-foreground">
@@ -398,6 +404,9 @@ function StepTraces({ call, traces }: { call: AgentCall; traces: AgentSessionDet
     </div>
   );
 }
+
+/** A step's traces on a phone: the columns that go so the name is read whole. */
+const NARROW_HIDDEN: ReadonlySet<string> = new Set(["when", "status", "queries", "issues", "app"]);
 
 interface CheckResult {
   rule: string;
@@ -472,15 +481,23 @@ interface Row {
 }
 
 const NUMBER_COLUMNS: DataColumn<Row>[] = [
-  // A few short words: the numbers keep the room, Change too in the page's narrow column.
-  { id: "label", label: "", required: true, min: 9, className: "text-muted-foreground", cell: (row) => row.label },
-  { id: "before", label: "Before", width: 8, num: true, cell: (row) => row.before },
-  { id: "after", label: "After", width: 8, num: true, cell: (row) => row.after },
+  // A few short words: the numbers keep the room, all three on a phone too; the words wrap instead.
+  {
+    id: "label",
+    label: "",
+    required: true,
+    min: 5,
+    className: "whitespace-normal text-muted-foreground",
+    cell: (row) => row.label,
+  },
+  { id: "before", label: "Before", width: 6.5, num: true, required: true, cell: (row) => row.before },
+  { id: "after", label: "After", width: 6.5, num: true, required: true, cell: (row) => row.after },
   {
     id: "change",
     label: "Change",
-    width: 7,
+    width: 6,
     num: true,
+    required: true,
     className: (row) => (row.better === null ? "text-muted-foreground" : row.better ? "text-ok" : "text-error"),
     cell: (row) => row.change,
   },
