@@ -610,7 +610,7 @@ function useShownRecords({
 }) {
   const ranKinds = [...(chains.counts?.values() ?? [])].map((each) => each.span_kinds);
   const knowsKinds = ranKinds.some((each) => each !== undefined);
-  const kept = listRows.filter((row) => row.trace.id === rootId || !isGone(row, chains.counts));
+  const kept = listRows.filter((row) => row.trace.id === rootId || !isGone(row, chains));
   const records = filteredRecords(kept, filter, rootId).filter(
     (row) => !knowsKinds || showsKinds(chains.counts?.get(row.trace.id)?.span_kinds, kinds),
   );
@@ -814,7 +814,7 @@ function PanelApp({ route }: { route: Route }) {
   const history = useTabHistory();
   // The latest rows first, older ones as the list is scrolled to its end: the list asks for, and counts, only those.
   const [roots, setRoots] = useState(LIST_PAGE);
-  const { rows, stored, runs, counts, more } = useTabRows(history, roots);
+  const { rows, stored, runs, counts, asked, more } = useTabRows(history, roots);
   const listed = withRuns(rows, runs);
   // The list says what each chain adds up to: the waterfall needs no chain loaded per row for its numbers.
   const rowChains = useRowChains(counts ? NO_ROWS : listed, stored);
@@ -845,6 +845,8 @@ function PanelApp({ route }: { route: Route }) {
     apps: shown.apps,
     loading: rowChains.loading,
     counts: counts ?? rowChains.counts,
+    // Without the agent's numbers (a source that can't count), no row is said gone: a chain not loaded yet isn't.
+    asked: counts ? asked : undefined,
     settled,
     cut: rowChains.cut,
     open: chainOpen,
@@ -870,7 +872,8 @@ function PanelApp({ route }: { route: Route }) {
     <PanelWaterfall
       tab={{
         rows,
-        listRows: recordsOf(inOrder(true, shown.rows))
+        // A request's task runs are in its tree, under the call that sent them: not records of their own.
+        listRows: recordsOf(inOrder(true, shown.rows).filter((row) => !row.run))
           .reverse()
           .map((row) => {
             const arriving = arrivingIn(rows, stored, row.trace.id) === true;

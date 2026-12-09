@@ -151,6 +151,11 @@ export interface ListChains {
    */
   counts?: ReadonlyMap<string, RowCounts> | undefined;
   /**
+   * The rows the store was asked for with `counts`: one of these it has no numbers for has left it. Undefined where
+   * the list can't tell: no row is said gone.
+   */
+  asked?: ReadonlySet<string> | undefined;
+  /**
    * The rows whose chain has loaded once: until then a row's numbers are pending, not a definite 0 that jumps once
    * its calls' traces are counted. Undefined where chains aren't loaded at all: a row's own numbers are all there is.
    */
@@ -257,7 +262,7 @@ function ListItem({
         share={share}
         pending={recordPending(row)}
         // Asked for its chain and none came: its traces have left the local store.
-        gone={isGone(row, chains?.counts)}
+        gone={isGone(row, chains)}
       />
     </li>
   );
@@ -271,9 +276,14 @@ function ListItem({
 
 const GONE_NOTE = "Not in the local store anymore: newer traces took its place.";
 
-/** Asked for and not in the local store, nor on its way: newer traces took its place. */
-export function isGone(row: TraceRow, counts: ReadonlyMap<string, RowCounts> | undefined): boolean {
-  return counts !== undefined && !counts.has(row.trace.id) && !row.open && !row.awaiting && !row.arriving;
+/**
+ * Asked for and not in the local store, nor on its way: newer traces took its place. Only a row the store was asked
+ * for: one it wasn't (a task run its request's answer listed, a request still in flight) says nothing of the store.
+ */
+export function isGone(row: TraceRow, chains: Pick<ListChains, "counts" | "asked"> | undefined): boolean {
+  const { counts, asked } = chains ?? {};
+  if (!(counts && asked?.has(row.trace.id))) return false;
+  return !counts.has(row.trace.id) && !row.open && !row.awaiting && !row.arriving;
 }
 
 /** A record still waiting for its calls' traces: a view still open, or one whose calls' numbers are on their way. */
