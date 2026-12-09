@@ -420,6 +420,8 @@ test("Follow new goes from the open action straight to the next one once it is s
   await storeClick(2, "boom");
   await openApp(page, { posts: await posts(), boom: await broken() }, { recording: true, ids: FOLLOWED_IDS });
   await pill(page).click();
+  // The panel has the tab's history first: an action already in it when the panel loads is not new, not followed.
+  await expect(records(page)).toHaveText([/^view\s*\/app\//i]);
   await page.getByRole("button", { name: "Do boom" }).click();
   await expect(records(page).first()).toHaveText(/^click\s*"boom"/i);
   await expect(records(page).first()).toHaveAttribute("aria-current", "true");
