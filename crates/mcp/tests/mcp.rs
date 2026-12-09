@@ -3430,8 +3430,8 @@ fn register(registry: &Path, name: &str, dir: &Path, console: &str, token: &str)
 
 /// Per-repo mode: the BFF's project and the API's each have a store and an agent. The MCP server in the BFF's
 /// project follows the chain into the API's store as the console does: asked through the registry, with the token, no
-/// agent of its own needed; a neighbour gone is dropped and said stopped, one that doesn't answer is said and slows
-/// one answer only.
+/// agent of its own needed; a neighbour gone is marked stopped in the registry and said where its store served the
+/// chain's calls (by this MCP server and the next), one that doesn't answer is said and slows one answer only.
 // Two threads: the snapshots below ask the neighbour, served on this runtime, from the test's own thread.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chain_goes_on_into_another_projects_store_through_its_agent() {
@@ -3542,9 +3542,10 @@ first error: +0.2 ms error library-api app.db: no author 1
     assert!(kept.to_string().contains("secret-author"));
     assert_eq!(shared["traces"][&api1]["id"], api1.as_str());
 
-    // A neighbour gone (its port closed, its entry left) is dropped and said stopped, and so is one whose process is
-    // gone though its port answers (another program has it by now: here the API's agent); one that takes the
-    // connection and says nothing is said, and left out of the next answer without waiting again.
+    // A neighbour gone (its port closed, its entry left) is marked stopped, and so is one whose process is gone though
+    // its port answers (another program has it by now: here the API's agent); the one whose store served the calls
+    // (the API's) is said, the other not. One that takes the connection and says nothing is said, and left out of the
+    // next answer without waiting again.
     let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let gone_console = format!("http://{}/", gone.local_addr().unwrap());
     drop(gone);
@@ -3569,9 +3570,7 @@ first error: +0.2 ms error library-api app.db: no author 1
     exited.wait().unwrap();
     std::fs::write(
         registry.join("reused.json"),
-        json!({"pid": exited.id(), "dir": base.join("payments").join(".tracepanel"), "console": console,
-               "token": token})
-        .to_string(),
+        json!({"pid": exited.id(), "dir": api, "console": console, "token": token}).to_string(),
     )
     .unwrap();
     let neighbours = std::sync::Arc::new(tracepanel_server::neighbors::Asking::except_store(&bff));
@@ -3585,8 +3584,8 @@ first error: +0.2 ms error library-api app.db: no author 1
     let second_took = asked.elapsed();
 
     let note = format!(
-        "note: the agent of orders ({gone_console}), payments ({console}) didn't answer: it has stopped, and its \
-         traces down the chain are left out until its app runs again
+        "note: the agent of library-api ({console}) didn't answer: it has stopped, and its traces down the chain are \
+         left out until its app runs again
 note: the agent of billing ({hung_console}) didn't answer in time: its traces down the chain are left out"
     );
     assert!(first.ends_with(&format!("\n{note}")), "{first}");
@@ -3611,10 +3610,52 @@ warning 1 · info 1 · by app: library-bff 2
         second_took < std::time::Duration::from_millis(300),
         "{second_took:?}"
     );
-    assert!(!registry.join("gone.json").exists());
-    assert!(!registry.join("reused.json").exists());
-    assert!(registry.join("hung.json").exists());
+    let stopped_at = |name: &str| {
+        let entry: Value =
+            serde_json::from_str(&std::fs::read_to_string(registry.join(name)).unwrap()).unwrap();
+        entry["stopped_at"].is_u64()
+    };
+    assert_eq!(
+        (
+            stopped_at("gone.json"),
+            stopped_at("reused.json"),
+            stopped_at("hung.json")
+        ),
+        (true, true, false)
+    );
+
+    // The next MCP server finds the API's agent stopped in the registry, and says so again.
     drop(hung);
+    std::fs::remove_file(registry.join("hung.json")).unwrap();
+    let next = Server::new(bff.clone(), false).with_neighbours(std::sync::Arc::new(
+        tracepanel_server::neighbors::Asking::except_store(&bff),
+    ));
+    let (again, _) = tool(&next, "get_trace", json!({"id": id})).await;
+
+    assert!(
+        again.ends_with(&format!(
+            "\nnote: the agent of library-api ({console}) didn't answer: it has stopped, and its traces down the chain \
+             are left out until its app runs again"
+        )),
+        "{again}"
+    );
+    assert!(!again.contains("not traced"), "{again}");
+
+    // The API's agent registered again: its stopped entry goes, the chain is whole, and the agent gone that served
+    // none of it says nothing.
+    register(&registry, "api", &api, &console, &token);
+    let whole = Server::new(bff.clone(), false).with_neighbours(std::sync::Arc::new(
+        tracepanel_server::neighbors::Asking::except_store(&bff),
+    ));
+    let (resolved, _) = tool(&whole, "get_trace", json!({"id": id})).await;
+
+    assert!(
+        resolved.contains("chain: 2 traces down its calls (library-api)"),
+        "{resolved}"
+    );
+    assert!(!resolved.contains("note:"), "{resolved}");
+    assert!(!registry.join("reused.json").exists());
+    assert!(stopped_at("gone.json"));
     let _ = std::fs::remove_dir_all(&base);
 }
 

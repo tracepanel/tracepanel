@@ -749,13 +749,20 @@ fn shown(server: &Server, doc: &Value, focus: Focus) -> Result<String, Refusal> 
     );
     let asked = Instant::now();
     let chain = server.chain(compact::text(doc, "id"), true)?;
-    // An agent that didn't answer may have the traces of calls none answered: they aren't said untraced.
-    let unanswered = !server.silent_since(asked).is_empty();
+    // An agent that didn't answer in time may have the traces of calls none answered: they aren't said untraced. Nor
+    // are the calls an agent that stopped served, or others to their hosts.
+    let silent = server.silent_since(asked);
+    let late = silent.iter().any(|agent| !agent.stopped);
+    let stopped: HashSet<&str> = silent
+        .iter()
+        .flat_map(|agent| agent.calls.iter().map(String::as_str))
+        .collect();
     if let Some(chain) = &chain {
         if let Some(section) = chain_section(chain, compact::text(doc, "id")) {
             answer.push_str(&format!("\n\n{section}"));
         }
-        if let Some(section) = untraced_section(chain, search::now_us()).filter(|_| !unanswered) {
+        if let Some(section) = untraced_section(chain, search::now_us(), &stopped).filter(|_| !late)
+        {
             answer.push_str(&format!("\n\n{section}"));
         }
     }
@@ -1394,9 +1401,10 @@ fn carries(span: &Value) -> bool {
 }
 
 /// The calls down the chain no trace answered and none will, as the console says them ("not traced"): they carried
-/// the trace on, ended (not cut short) more than WAITED_US ago, and no call of the chain to the same host was answered.
-/// None when a limit left traces out of the chain.
-fn untraced_section(chain: &Chain, now: i64) -> Option<String> {
+/// the trace on, ended (not cut short) more than WAITED_US ago, and no call of the chain to the same host was answered,
+/// nor served by an agent that stopped (`stopped`, the calls its store has). None when a limit left traces out of the
+/// chain.
+fn untraced_section(chain: &Chain, now: i64, stopped: &HashSet<&str>) -> Option<String> {
     if chain.capped {
         return None;
     }
@@ -1416,7 +1424,10 @@ fn untraced_section(chain: &Chain, now: i64) -> Option<String> {
                 .into_iter()
                 .flatten()
                 .filter(|span| carries(span))
-                .map(move |span| (span, answered.contains(&(at, compact::text(span, "id")))))
+                .map(move |span| {
+                    let id = compact::text(span, "id");
+                    (span, answered.contains(&(at, id)) || stopped.contains(id))
+                })
         })
         .collect();
     let known: HashSet<String> = calls
