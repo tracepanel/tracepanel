@@ -32,7 +32,8 @@ export type Node =
       opened: boolean;
       clock?: Clock | undefined;
     }
-  | { type: "waiting"; key: string; span: Span; kind: "task" };
+  // `known`: the trace's links said no run is linked yet; before they come, the row holds its place (see linkedNodes).
+  | { type: "waiting"; key: string; span: Span; kind: "task"; known: boolean };
 
 export type SpanNode = Extract<Node, { type: "span" }>;
 
@@ -309,15 +310,25 @@ function taskNode(run: TraceSummary, chain: Chain): Node {
  * apps served under the call that reached them.
  */
 function linkedNodes(trace: Trace, related: Related | undefined, chain: Chain): [string, Node][] {
-  if (!related) return [];
+  // The trace on screen before its links come: each task it enqueued has its row from the first render, waiting
+  // until the links say whether it ran, so the rows below don't move down a line when they come. Deeper down the
+  // chain, a trace with no links is one whose links are not asked for: its tasks show no row.
+  if (!related) return chain.level === 0 ? waitingNodes(trace, new Set(), false) : [];
   const spans = new Map(trace.spans.map((span) => [span.id, span]));
   const tasks = linked(related.enqueued, related, "task", chain, spans);
   const run = new Set(tasks.map(([span]) => span));
-  const waiting = trace.spans
-    .filter((span) => span.kind === "task.enqueue" && !run.has(span.id))
-    .map((span): [string, Node] => [span.id, { type: "waiting", key: `waiting:${span.id}`, span, kind: "task" }]);
   const calls = linked(related.calls, related, "call", chain, spans);
-  return [...tasks, ...calls, ...remoteNodes(related, chain, spans), ...waiting];
+  return [...tasks, ...calls, ...remoteNodes(related, chain, spans), ...waitingNodes(trace, run, true)];
+}
+
+/** A row for each task the trace enqueued that has no run (`run`: the enqueues whose run is linked). */
+function waitingNodes(trace: Trace, run: ReadonlySet<string>, known: boolean): [string, Node][] {
+  return trace.spans
+    .filter((span) => span.kind === "task.enqueue" && !run.has(span.id))
+    .map((span): [string, Node] => [
+      span.id,
+      { type: "waiting", key: `waiting:${span.id}`, span, kind: "task", known },
+    ]);
 }
 
 /**

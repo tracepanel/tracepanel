@@ -139,12 +139,24 @@ export function appName(node: Extract<Node, { type: "task" }>): string | undefin
   return node.remote?.project ?? (typeof service === "string" ? service : undefined);
 }
 
-/** A task enqueued that no worker has run yet. */
+/** How long after its enqueue a task with no run linked yet is taken to be waiting for a worker. */
+const WAITING_MS = 60_000;
+
+/**
+ * A task enqueued that no worker has run yet. Before the trace's links say so (`known`), one enqueued a moment ago
+ * is taken to wait (a worker takes it soon); an older one shows its name until its run takes the row.
+ */
 function waitingView(node: Extract<Node, { type: "waiting" }>, trace: Trace): LinkedView {
+  const recent = Date.now() - (node.span.start + node.span.duration) / 1000 < WAITING_MS;
+  const name = node.span.attrs["task.name"];
   return {
     status: undefined,
     kind: "task",
-    text: <span className="tp-map-text tp-map-waiting">waiting for a worker…</span>,
+    text: (
+      <span className="tp-map-text tp-map-waiting">
+        {node.known || recent ? "waiting for a worker…" : typeof name === "string" ? name : ""}
+      </span>
+    ),
     track: <span className="tp-map-track" aria-hidden="true" />,
     time: `+${duration(Math.max(node.span.start - trace.start, 0))}`,
   };
