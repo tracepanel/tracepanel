@@ -189,6 +189,22 @@ test("a session in a narrow window keeps its numbers and its traces' paths", asy
   expect(await path.evaluate((text) => text.scrollWidth <= Math.ceil(text.getBoundingClientRect().width))).toBe(true);
 });
 
+for (const width of [1000, 1920]) {
+  test(`a session in a ${width} px window keeps its traces' paths whole, the numbers giving way`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`/#/agent/${session}`);
+    const steps = page.getByRole("list", { name: "Session timeline" }).locator(":scope > li");
+    const paths = steps.getByRole("link", { name: /^GET \/agent\// }).locator(".tp-map-text, .truncate");
+
+    await expect(steps).toHaveCount(5);
+    await expect(paths.first()).toBeVisible();
+    const cut = await paths.evaluateAll((texts) =>
+      texts.filter((text) => text.scrollWidth > text.clientWidth).map((text) => text.textContent),
+    );
+    expect(cut).toEqual([]);
+  });
+}
+
 test("the traces an agent made carry its mark; a session's traces are a search away", async ({ page }) => {
   await page.goto("/#/traces?q=by%3Aagent");
   await expect(page.getByRole("link", { name: /^GET \/agent\/made, 200/ })).toContainText("agent");

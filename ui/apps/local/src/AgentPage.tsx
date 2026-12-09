@@ -400,6 +400,7 @@ function StepTraces({ call, traces }: { call: AgentCall; traces: AgentSessionDet
             selectedId={null}
             hrefFor={(id) => traceHref(id)}
             header={false}
+            nameMin={STEP_NAME_MIN}
           />
         </HiddenColumns.Provider>
       ) : null}
@@ -411,6 +412,9 @@ function StepTraces({ call, traces }: { call: AgentCall; traces: AgentSessionDet
     </div>
   );
 }
+
+/** The room a step's trace keeps for its name ("GET /api/catalog/products" whole), the numbers giving way first. */
+const STEP_NAME_MIN = 20;
 
 /** A step's traces on a phone: the columns that go so the name is read whole. */
 const NARROW_HIDDEN: ReadonlySet<string> = new Set(["when", "status", "queries", "issues", "app"]);
