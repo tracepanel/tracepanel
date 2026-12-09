@@ -45,6 +45,8 @@ export type JobRow = Schemas["JobRow"];
 export type RpcRow = Schemas["RpcRow"];
 export type PageRow = Schemas["PageRow"];
 export type Related = Schemas["Related"];
+/** Another project's trace for a call, as its agent answered (in `Related.remote_calls`). */
+export type RemoteCall = Schemas["RemoteCall"];
 /** Where a trace hangs in its chain of calls (GET /traces/{id}/chain), with the trace on the chain's clock. */
 export type ChainTrace = Schemas["ChainTrace"];
 /** A trace's chain of calls (GET /traces/{id}/chain): its traces, and its own N+1 across apps. */

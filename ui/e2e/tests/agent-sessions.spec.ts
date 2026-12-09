@@ -166,6 +166,26 @@ test("a session reads top to bottom: each call a step, with its verdict, traces,
   await expect(page).toHaveURL(new RegExp(`#/agent/${session}$`));
 });
 
+test("a session in a narrow window keeps its numbers and its traces' paths", async ({ page }) => {
+  await page.setViewportSize({ width: 595, height: 900 });
+  await page.goto(`/#/agent/${session}`);
+  const steps = page.getByRole("list", { name: "Session timeline" }).locator(":scope > li");
+
+  // Before, after and the change, all three: the label column gives way, not the numbers.
+  const compare = steps.nth(2);
+  for (const name of ["Before", "After", "Change"]) {
+    await expect(compare.getByRole("columnheader", { name, exact: true })).toBeVisible();
+  }
+  await expect(compare.getByRole("row", { name: /SQL queries/ })).toContainText("-99%");
+  // A step's trace says its path whole, not "/…".
+  const path = steps
+    .nth(0)
+    .getByRole("link", { name: /^GET \/agent\/made, 200/ })
+    .getByText("/agent/made");
+  await expect(path).toBeVisible();
+  expect(await path.evaluate((text) => text.scrollWidth <= Math.ceil(text.getBoundingClientRect().width))).toBe(true);
+});
+
 test("the traces an agent made carry its mark; a session's traces are a search away", async ({ page }) => {
   await page.goto("/#/traces?q=by%3Aagent");
   await expect(page.getByRole("link", { name: /^GET \/agent\/made, 200/ })).toContainText("agent");

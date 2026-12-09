@@ -63,11 +63,80 @@ fn read_error(error: ReadError) -> String {
     }
 }
 
-fn no_store(dir: &Path) -> String {
-    format!(
-        "No traces yet: {} has no store. Run the app with Tracepanel and make a request.",
-        dir.display()
-    )
+/// Why `dir` has no traces to read: no store yet, or only an older agent's. A store's file is named by its format
+/// (`traces.v25.sqlite3`): an agent of an older format keeps writing its own file while it runs, which this one
+/// doesn't read.
+pub(crate) fn no_store(dir: &Path) -> String {
+    let ours = env!("CARGO_PKG_VERSION");
+    match (older_store(dir), running_agent(dir)) {
+        (Some(file), Some(version)) => {
+            let version = version.map_or_else(String::new, |version| format!(" ({version})"));
+            format!(
+                "No traces in this version's store: an older Tracepanel agent{version} runs on {}, writing {file}, \
+                 which this one ({ours}) doesn't read. Stop it (or the app that started it) and start the app with \
+                 this version, or give that app a store of its own.",
+                dir.display()
+            )
+        }
+        (Some(file), None) => format!(
+            "No traces yet in this version's store: {} has only {file}, an older Tracepanel agent's. Run the app with \
+             this version ({ours}) and make a request.",
+            dir.display()
+        ),
+        _ => format!(
+            "No traces yet: {} has no store. Run the app with Tracepanel and make a request.",
+            dir.display()
+        ),
+    }
+}
+
+/// The newest store file in `dir` of a format before this agent's, by name.
+fn older_store(dir: &Path) -> Option<String> {
+    let ours: u32 = tracepanel_store_local::version().parse().ok()?;
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let format: u32 = name
+                .strip_prefix("traces.v")?
+                .strip_suffix(".sqlite3")?
+                .parse()
+                .ok()?;
+            (format < ours).then_some((format, name))
+        })
+        .max()
+        .map(|(_, name)| name)
+}
+
+/// The agent serving `dir`'s console (`console.addr`), if one answers: with its version, which an agent says from
+/// 0.16 on (`api/app`).
+fn running_agent(dir: &Path) -> Option<Option<String>> {
+    let url = std::fs::read_to_string(dir.join("console.addr")).ok()?;
+    let url = url.trim().replace("://0.0.0.0:", "://127.0.0.1:");
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_millis(400)))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .new_agent();
+    let mut response = agent
+        .get(format!("{}/api/app", url.trim_end_matches('/')))
+        .call()
+        .ok()?;
+    if response.status() != 200 {
+        return Some(None);
+    }
+    let text = response
+        .body_mut()
+        .with_config()
+        .limit(1 << 16)
+        .read_to_string()
+        .ok();
+    let version = text
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|about| about["agent"].as_str().map(str::to_owned));
+    Some(version)
 }
 
 fn document(reader: &Reader, id: &str) -> Result<Value, String> {

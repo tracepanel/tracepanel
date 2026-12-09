@@ -71,6 +71,39 @@ Claude Code asks to approve the servers in .mcp.json the first time it starts he
     );
     assert!(read(&dir, "AGENTS.md").starts_with("<!-- tracepanel:start -->\n## Tracepanel\n"));
 
+    // Again: the AGENTS.md it wrote isn't a sign of Codex, and every file stays byte for byte.
+    let files = |dir: &Path| {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let text = std::fs::read(&path).unwrap_or_default();
+                (path, text)
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let before = files(&dir);
+
+    let (code, out) = agent(&dir, &["mcp", "install"]);
+
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        format!(
+            "Command: {} mcp (no Python, JavaScript or Go project with Tracepanel here; tracepanel-agent isn't on PATH: the full path to this one)
+Found: Claude Code (.mcp.json)
+.mcp.json: already set up for Claude Code
+AGENTS.md: the instructions are up to date
+Claude Code asks to approve the servers in .mcp.json the first time it starts here.
+",
+            exe.display()
+        )
+    );
+
+    assert_eq!(files(&dir), before);
+
     let (code, out) = agent(&dir, &["mcp", "uninstall"]);
 
     assert_eq!(code, 0);

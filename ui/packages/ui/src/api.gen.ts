@@ -1946,15 +1946,7 @@ export interface components {
             /** @description The traces other apps served for this trace's calls, oldest first. */
             calls: components["schemas"]["TraceSummary"][];
             /** @description The traces another project's agent on this machine has for this trace's calls no trace here answered, asked by the W3C ids they carried: each with the call's span here, and that project's console. */
-            remote_calls?: {
-                /** @description The call's span in this trace. */
-                span_id: string;
-                trace: components["schemas"]["TraceSummary"];
-                /** @description The other project's console, http://127.0.0.1:PORT/. */
-                console: string;
-                /** @description The other project's folder name. */
-                project: string;
-            }[];
+            remote_calls?: components["schemas"]["RemoteCall"][];
             /** @description The whole traces of calls and remote_calls (up to 50 of calls), by trace id: the call tree opens each under its call, and these traces' own links (their related) the calls they made in turn. */
             call_traces?: {
                 [key: string]: components["schemas"]["trace.schema"];
@@ -1967,6 +1959,18 @@ export interface components {
             notes?: components["schemas"]["Note"][];
             /** @description For a task run in a workflow (it has task.parent_id, task.root_id, task.group_id, task.depends_on or task.callback, or another run names its task.id): the runs around it. Absent otherwise. */
             workflow?: components["schemas"]["Workflow"];
+        };
+        /** @description Another project's trace for a call, as its agent on this machine answered. */
+        RemoteCall: {
+            /** @description The call's span in the trace that made it. */
+            span_id: string;
+            trace: components["schemas"]["TraceSummary"];
+            /** @description The other project's console, http://127.0.0.1:PORT/. */
+            console: string;
+            /** @description The other project's folder name. */
+            project: string;
+            /** @description The traces other projects' agents have for this trace's own calls, asked in turn (its whole trace and theirs are in the call_traces of the links that list it): a chain through a third project. */
+            remote_calls?: components["schemas"]["RemoteCall"][];
         };
         /** @description A task run's workflow, by the task ids its runs record. A step sent from inside the run before it is linked already (enqueued_by and enqueued): it is not listed here again. */
         Workflow: {

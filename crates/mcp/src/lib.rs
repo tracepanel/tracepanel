@@ -38,7 +38,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tracepanel_store_local::{Chain, Neighbours, Reader, Remote, ServedCalls};
+use tracepanel_store_local::{Calls, Chain, Neighbours, Reader, Remote, ServedCalls, Unanswered};
 
 const INSTRUCTIONS: &str = "Tracepanel records what the app does on each request, task and command: SQL, errors, \
     logs, timings; and finds issues in it (N+1 and duplicate queries, slow queries, long transactions, exceptions) \
@@ -47,7 +47,7 @@ const INSTRUCTIONS: &str = "Tracepanel records what the app does on each request
     code: make the request with an `X-Tracepanel-Profile: 1` header (`memory` for its memory too), wait_for_trace, \
     get_profile (the trace's profile, then those of the services its calls reached), fix, profile it again, \
     compare_traces. request makes a GET to the app on this machine and returns the trace it left (profile: cpu or \
-    memory profiles it); request_write sends POST, PUT, PATCH or DELETE, after the user agrees. check gives a \
+    memory profiles it); request_write sends POST, PUT, PATCH, DELETE or OPTIONS, after the user agrees. check gives a \
     verdict, PASS or FAIL with a line per rule: the project's budgets ([budgets] in tracepanel.toml), the baseline \
     baseline_save keeps (save it before a change), else no errors and no new issues since the endpoint's previous \
     trace; check after each fix. Once a change is verified, call report with the traces before and after and show \
@@ -106,10 +106,11 @@ impl Server {
         self
     }
 
-    /// Other projects' traces for the calls of trace `id` that no trace here answered: their agents asked.
-    pub(crate) fn served(&self, id: &str) -> ServedCalls {
+    /// Other projects' traces for the calls of a trace no trace here answered, or of another project's trace: their
+    /// agents asked.
+    pub(crate) fn served(&self, calls: Calls) -> ServedCalls {
         match &self.neighbours {
-            Some(neighbours) => neighbours.served(&self.reader, id),
+            Some(neighbours) => neighbours.served(&self.reader, calls),
             None => Ok(Vec::new()),
         }
     }
@@ -120,11 +121,11 @@ impl Server {
         id: &str,
         whole: bool,
     ) -> Result<Option<Chain>, tracepanel_store_local::Error> {
-        self.reader.chain(id, whole, &|owner| self.served(owner))
+        self.reader.chain(id, whole, &|calls| self.served(calls))
     }
 
-    /// The other projects' agents asked since `since` that didn't answer in time: (project, console).
-    pub(crate) fn silent_since(&self, since: std::time::Instant) -> Vec<(String, String)> {
+    /// The other projects' agents to be asked since `since` that didn't answer.
+    pub(crate) fn silent_since(&self, since: std::time::Instant) -> Vec<Unanswered> {
         self.neighbours
             .as_ref()
             .map(|neighbours| neighbours.silent_since(since))

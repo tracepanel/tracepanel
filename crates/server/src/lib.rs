@@ -25,8 +25,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracepanel_protocol::{Activity, Batch, Sink, Thresholds, browsers};
 use tracepanel_store_local::{
-    Chain, Neighbours, ReadError, Reader, Selection, ServedCalls, call_summary, chain_issues,
-    log_summary,
+    Calls, Chain, Neighbours, ReadError, Reader, Selection, ServedCalls, call_summary,
+    chain_issues, log_summary,
 };
 
 /// The console's UI, built from `ui/` into `ui-dist/` (`scripts/ui.sh`): what the browser loads, not the notices.
@@ -392,25 +392,35 @@ async fn related(State(reader): State<Shared>, Path(id): Path<String>) -> Respon
         Ok(whole) => whole,
         Err(failure) => return failure.into_response(),
     };
-    // A neighbour's whole trace goes with the others, out of the list of calls.
-    for doc in remote
-        .iter_mut()
-        .filter_map(|call| call.as_object_mut()?.remove("detail"))
-    {
-        if let Some(id) = doc["id"].as_str().map(str::to_owned) {
-            whole.insert(id, doc);
-        }
-    }
+    // A neighbour's whole trace goes with the others, out of the list of calls, those down its calls too.
+    take_details(&mut remote, &mut whole);
     related["remote_calls"] = Value::Array(remote);
     related["call_traces"] = Value::Object(whole);
     json_response(StatusCode::OK, related.to_string())
 }
 
-/// Other projects' traces for the calls of a trace that no trace here answered, as the chain takes them: (the call's
-/// span, the trace, the project). Blocking: asks the other agents on this machine.
-fn served_by_neighbours(reader: &Reader, id: &str) -> ServedCalls {
+/// The whole traces of neighbours' answers (`detail`), taken out into `whole` by id, those under them too.
+fn take_details(calls: &mut [Value], whole: &mut serde_json::Map<String, Value>) {
+    for call in calls.iter_mut() {
+        let Some(call) = call.as_object_mut() else {
+            continue;
+        };
+        if let Some(doc) = call.remove("detail")
+            && let Some(id) = doc["id"].as_str().map(str::to_owned)
+        {
+            whole.insert(id, doc);
+        }
+        if let Some(Value::Array(under)) = call.get_mut("remote_calls") {
+            take_details(under, whole);
+        }
+    }
+}
+
+/// Other projects' traces for the calls of a trace that no trace here answered, or of another project's trace, as
+/// the chain takes them: (the call's span, the trace, the project). Blocking: asks the other agents on this machine.
+fn served_by_neighbours(reader: &Reader, calls: Calls) -> ServedCalls {
     match IDENTITY.get() {
-        Some((_, console)) => neighbors::Asking::except_console(console).served(reader, id),
+        Some((_, console)) => neighbors::Asking::except_console(console).served(reader, calls),
         None => Ok(Vec::new()),
     }
 }
@@ -436,7 +446,7 @@ fn scope_of(query: &HashMap<String, String>) -> (bool, Selection) {
 /// A trace's chain, as the scope asks for it; none when the trace isn't stored.
 async fn chain_of(reader: &Shared, id: String, whole: bool) -> Result<Option<Chain>, Failure> {
     read(reader, move |reader| {
-        Ok(reader.chain(&id, whole, &|owner| served_by_neighbours(reader, owner))?)
+        Ok(reader.chain(&id, whole, &|calls| served_by_neighbours(reader, calls))?)
     })
     .await
 }
@@ -602,7 +612,7 @@ async fn snapshot(
     }
     let values = query.get("values").is_some_and(|value| value == "1");
     match read(&reader, move |reader| {
-        Ok(reader.snapshot(&id, values, &|owner| served_by_neighbours(reader, owner))?)
+        Ok(reader.snapshot(&id, values, &|calls| served_by_neighbours(reader, calls))?)
     })
     .await
     {
@@ -638,7 +648,7 @@ async fn snapshot_page(
     let values = asked["values"] == true;
     let reader = reader.clone();
     let made = tokio::task::spawn_blocking(move || {
-        let remote = |owner: &str| served_by_neighbours(&reader, owner);
+        let remote = |calls: Calls| served_by_neighbours(&reader, calls);
         snapshot_file(&reader, &id, values, asked.get("plans"), &remote)
     })
     .await;
@@ -1096,7 +1106,7 @@ async fn remote_calls(unanswered: Vec<(String, String, String)>) -> Vec<Value> {
     }
     let console = console.clone();
     tokio::task::spawn_blocking(move || {
-        neighbors::Asking::except_console(&console).answers(&unanswered)
+        neighbors::Asking::except_console(&console).answers_down(&unanswered)
     })
     .await
     .unwrap_or_default()
@@ -1129,18 +1139,23 @@ async fn served(
     })
     .await
     {
-        // The whole trace too: the asking console opens it under its call.
+        // The whole trace too: the asking console opens it under its call. And its own calls no trace here
+        // answered: the asking agent asks the others about them in turn, down the chain.
         Ok(Some(trace)) => {
             let id = trace["id"].as_str().unwrap_or_default().to_owned();
-            let detail = read(&reader, move |reader| Ok(reader.get_trace(&id)?))
-                .await
-                .ok()
-                .flatten()
+            let detail = read(&reader, move |reader| {
+                let doc = reader.get_trace(&id)?;
+                Ok((doc, reader.unanswered_calls(&id)?))
+            })
+            .await
+            .ok();
+            let (doc, calls) = detail.unwrap_or_default();
+            let detail = doc
                 .and_then(|doc| serde_json::from_str::<Value>(&doc).ok())
                 .unwrap_or(Value::Null);
             json_response(
                 StatusCode::OK,
-                json!({"trace": trace, "detail": detail}).to_string(),
+                json!({"trace": trace, "detail": detail, "calls": calls}).to_string(),
             )
         }
         Ok(None) => not_found(),

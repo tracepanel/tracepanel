@@ -5,7 +5,7 @@ import { callTemplate } from "./lib/calls";
 import { shifted } from "./lib/scope";
 import { isShown, overlaps, type TimeRange } from "./lib/slice";
 import { CALL_KINDS, DATASTORES, MESSAGING, RPC } from "./lib/systems";
-import type { IssueKind, Log, Related, Span, Trace, TraceError, TraceSummary } from "./types";
+import type { IssueKind, Log, Related, RemoteCall, Span, Trace, TraceError, TraceSummary } from "./types";
 
 export type Node =
   // `served`: the trace another app served for this call, merged into its row (see hopOf); its rows are then this
@@ -138,6 +138,32 @@ function collapse(nodes: Node[]): Node[] {
 export interface Remote {
   console: string;
   project: string;
+  /** The traces its own calls reached, other projects' agents asked in turn: under its calls. */
+  calls?: readonly RemoteCall[] | undefined;
+}
+
+const NO_LINKS: Related = {
+  // biome-ignore-start lint/style/useNamingConvention: wire format.
+  enqueued_by: null,
+  enqueued: [],
+  connection: null,
+  connection_events: [],
+  sent_by: null,
+  delivered: [],
+  called_by: null,
+  calls: [],
+  via: {},
+  // biome-ignore-end lint/style/useNamingConvention: wire format.
+};
+
+/**
+ * Another project's trace's links, as those of the trace whose call reached it bring them: the traces its own calls
+ * reached in a third project, whole where those links have them. None when it reached none.
+ */
+function remoteLinks(remote: Remote, whole: Related["call_traces"]): Related | undefined {
+  if (!remote.calls?.length) return undefined;
+  // biome-ignore lint/style/useNamingConvention: wire format.
+  return { ...NO_LINKS, remote_calls: [...remote.calls], ...(whole ? { call_traces: whole } : {}) };
 }
 
 /**
@@ -213,18 +239,25 @@ function callNode(
 ): Node {
   const { run, whole, clock } = onClock(served, related.call_traces?.[served.id], call);
   const level = chain.level + 1;
-  const children = whole && !chain.seen.has(whole.id) ? servedRows(whole, chain, Boolean(remote)) : [];
+  const children = whole && !chain.seen.has(whole.id) ? servedRows(whole, chain, remote, related.call_traces) : [];
   const opened = level === 1 || callsOf(related) <= CHAIN_OPEN_MAX;
   return { type: "task", key, run, kind: "call", remote, whole, children, level, opened, clock };
 }
 
 /**
  * What the other app did for the call: its request's rows, the request itself being the call's row; under its own
- * calls, the traces they reached in turn, once their links are loaded (another project's trace has none here).
+ * calls, the traces they reached in turn, once their links are loaded (another project's trace has none here: those
+ * its agent's neighbours answered come with it).
  */
-function servedRows(whole: Trace, chain: Chain, remote: boolean): Node[] {
+function servedRows(
+  whole: Trace,
+  chain: Chain,
+  remote: Remote | undefined,
+  callTraces: Related["call_traces"],
+): Node[] {
   const level = chain.level + 1;
-  const related = remote || level >= CHAIN_LEVELS ? undefined : chain.relatedOf(whole.id);
+  const links = remote ? remoteLinks(remote, callTraces) : chain.relatedOf(whole.id);
+  const related = level >= CHAIN_LEVELS ? undefined : links;
   const next = { ...chain, level, seen: new Set([...chain.seen, whole.id]) };
   return buildTree(withShownLogs(whole, chain.allLogs), related, next).flatMap((node) =>
     node.type === "span" && node.span.parent_id === null ? node.children : [node],
@@ -233,9 +266,13 @@ function servedRows(whole: Trace, chain: Chain, remote: boolean): Node[] {
 
 /** The traces other projects' agents have for this trace's calls, under the calls. */
 function remoteNodes(related: Related, chain: Chain, spans: SpanById): [string, Node][] {
-  return (related.remote_calls ?? []).map(({ span_id, trace, console, project }): [string, Node] => [
+  return (related.remote_calls ?? []).map(({ span_id, trace, console, project, remote_calls }): [string, Node] => [
     span_id,
-    callNode(`remote:${trace.id}`, trace, related, chain, spans.get(span_id), { console, project }),
+    callNode(`remote:${trace.id}`, trace, related, chain, spans.get(span_id), {
+      console,
+      project,
+      calls: remote_calls,
+    }),
   ]);
 }
 

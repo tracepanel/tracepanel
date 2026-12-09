@@ -15,14 +15,12 @@
   `--dir`, `--values` and `--apps` go after `--command` too.
 - `mcp install --invoked-as CMD`: an SDK's CLI passes how it was run, and the
   hints install prints name that command, not `tracepanel-agent`.
-- MCP: `request` and `request_write` call the app on this machine and return
-  the trace it left. `check` says PASS or FAIL against the budgets in
-  `tracepanel.toml` and the baseline `baseline_save` keeps, from each
-  endpoint's latest 10 traces.
+- MCP: `request` and `request_write` call the app and return its trace.
+  `check` says PASS or FAIL against the budgets in `tracepanel.toml` and the
+  baseline `baseline_save` keeps (each endpoint's latest 10 traces).
 - `tracepanel-agent check` for CI: exits 1 on FAIL, `--format github`
-  annotates. `check`, `compare_traces` and `find_traces` return JSON too,
-  with the console links (`console`, and `console_url` per trace), as
-  `report` does.
+  annotates. `check`, `compare_traces`, `find_traces` and `report` return
+  JSON too, with console links (`console`, `console_url` per trace).
 - MCP: `report` writes a change's before and after as Markdown for the PR,
   with both traces as snapshot files in `.tracepanel/reports/`. Answers end
   with a console link to the exact trace, tab and row.
@@ -54,6 +52,15 @@
   snapshot with values shows the query plans it carries.
 - The agent is no longer published to Maven Central: the Java SDK downloads
   it from npm, as the other SDKs do. Versions already there stay.
+
+### Fixed
+
+- A chain of calls through three projects, each with its own agent, is
+  followed to the end in the console and MCP, not one project deep. An agent
+  that stopped is said, not its calls "not traced".
+- A second `mcp install` changes nothing: the `AGENTS.md` it wrote no longer
+  reads as Codex's, which added `.codex/config.toml`.
+- MCP says when only an older agent's store is there, and that agent runs.
 
 ## 0.17.0 (2026-11-20)
 

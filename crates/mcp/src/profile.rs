@@ -1149,16 +1149,6 @@ fn cpu(profile: &Profile, top: usize, merged: bool) -> String {
         })
         .collect();
     let rows = functions(&view);
-    // A row that is a share's whole time (GC, the framework's, a wait) says that share's percent, as the share line.
-    let percent_of = |frame: &Frame, own: f64| {
-        let named = frame
-            .share
-            .or_else(|| frame.waiting.then(|| shares::label(shares::WAITING)));
-        named
-            .and_then(|name| split.by_label(name))
-            .filter(|said| profile.readable && said.us == own)
-            .map_or_else(|| share(own, total), |said| said.percent.clone())
-    };
     let mut by_self = vec![format!("\nfunctions by self time ({seen_as}):")];
     by_self.extend(
         rows.iter()
@@ -1169,7 +1159,7 @@ fn cpu(profile: &Profile, top: usize, merged: bool) -> String {
                 Some(format!(
                     "  {}  {}  {} · total {}",
                     duration(own),
-                    percent_of(frame, own),
+                    share(own, total),
                     frame.named(),
                     duration(all)
                 ))
@@ -1837,14 +1827,15 @@ allocation sites at the peak (1 of 1, 2.0 MB in all, largest first; ×: allocati
         let timed = app_profile(&[python, python], Kind::Cpu, 5).unwrap();
         let cpu = app_profile(&[go, go], Kind::Cpu, 5).unwrap();
 
-        let rows = |read: &str| {
+        let list = |read: &str, head: &str| {
             read.lines()
-                .skip_while(|line| !line.starts_with("functions by self time"))
+                .skip_while(|line| !line.starts_with(head))
                 .skip(1)
                 .take_while(|line| !line.is_empty())
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         };
+        let rows = |read: &str| list(read, "functions by self time");
         assert_eq!(
             rows(&timed),
             [
@@ -1857,12 +1848,26 @@ allocation sites at the peak (1 of 1, 2.0 MB in all, largest first; ×: allocati
         assert_eq!(
             rows(&cpu),
             [
-                "  82 ms  42%  waiting · off CPU · total 82 ms",
+                "  82 ms  41%  waiting · off CPU · total 82 ms",
                 "  47 ms  24%  editDistance (yours) — similar.go:40 · total 50 ms",
                 "  40 ms  20%  SQL postgresql (Database) · total 40 ms",
                 "  20 ms  10%  HTTP GET prices.internal (External calls) · total 20 ms",
                 "  9 ms  5%  (*App).listProducts (yours) — catalog.go:10 · total 60 ms",
             ]
+        );
+        // A row says the same percent of the same time in each list: of the time the profile is of.
+        let row = |head: &str| {
+            list(&cpu, head)
+                .into_iter()
+                .find(|line| line.contains("off CPU"))
+        };
+        assert_eq!(
+            row("functions by total time"),
+            Some("  82 ms  41%  waiting · off CPU · self 82 ms".to_owned())
+        );
+        assert_eq!(
+            row("hottest paths"),
+            Some("  82 ms  41%  waiting · off CPU".to_owned())
         );
     }
 
