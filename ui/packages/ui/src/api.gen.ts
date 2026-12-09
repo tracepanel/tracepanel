@@ -840,7 +840,7 @@ export interface components {
             verdict: "PASS" | "FAIL" | null;
             /** @description One line: a request's status and numbers, what a check broke, a report's summary. */
             summary: string;
-            /** @description What the page draws of it: a request's `method` and `status`; a check's `endpoints` (as check's structuredContent); compare_traces' `before` and `after`; a report's `title`, `endpoint`, `before`, `after`, `issues` (fixed, new, still: counts) and `files` (report, before, after: paths for /agent/files/). */
+            /** @description What the page draws of it: a request's `method` and `status`; a check's `endpoints` (as check's structuredContent); compare_traces' `before`, `after` and `issues` (fixed, new, still: counts); a report's `title`, `endpoint`, `before`, `after`, `issues` (as compare_traces') and `files` (report, before, after: paths for /agent/files/). */
             detail: Record<string, never> | null;
             /** @description The traces it named */
             traces: string[];

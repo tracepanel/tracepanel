@@ -158,7 +158,7 @@ function TraceApp({ service }: { service: string }) {
  * scale of the typical longest listed (the 90th percentile: one far longer doesn't flatten the rest, it reaches the
  * end), as the panel's records have theirs.
  */
-function traceColumns(items: readonly TraceSummary[], wide: boolean): DataColumn<TraceSummary>[] {
+function traceColumns(items: readonly TraceSummary[], wide: boolean, nameMin?: number): DataColumn<TraceSummary>[] {
   const times = items.map((trace) => trace.duration).sort((a, b) => a - b);
   const longest = Math.max(1, times[Math.floor((times.length - 1) * 0.9)] ?? 1);
   // A task's state ("● failure") is longer than a request's status ("● 200"): its column as wide as it takes.
@@ -168,6 +168,8 @@ function traceColumns(items: readonly TraceSummary[], wide: boolean): DataColumn
       const width = wide ? 8.5 : (column.width ?? 6.75);
       return { ...column, width, cell: (trace: TraceSummary) => <TraceTime trace={trace} longest={longest} /> };
     }
+    if (nameMin !== undefined && column.id === "trace") return { ...column, min: nameMin };
+    if (nameMin !== undefined && column.id === "when") return { ...column, drop: 0.25 };
     return column.id === "status" && states ? { ...column, width: 8 } : column;
   });
   if (new Set(items.map((trace) => trace.service)).size < 2) return columns;
@@ -204,6 +206,7 @@ export function TracesTable({
   hrefFor,
   newIds,
   header = true,
+  nameMin,
 }: {
   table: string;
   items: readonly TraceSummary[];
@@ -214,11 +217,16 @@ export function TracesTable({
   newIds?: ReadonlySet<string> | undefined;
   /** The column titles; off for a few rows under what says what they are (an agent's step). */
   header?: boolean | undefined;
+  /**
+   * The least room the name keeps, in rem, the other columns left out for it first (When too): a few rows read for
+   * what they are (an agent's step), not scanned by their numbers.
+   */
+  nameMin?: number | undefined;
 }) {
   // A phone: no room for the bars (app.css hides them below 1100px), the column is the time's alone.
   const wide = !useMedia("(max-width: 40rem)");
   return (
-    <DataTable table={table} columns={traceColumns(items, wide)} header={header} stickyHeader={header}>
+    <DataTable table={table} columns={traceColumns(items, wide, nameMin)} header={header} stickyHeader={header}>
       {({ cells }) =>
         items.map((trace) => (
           <Tr

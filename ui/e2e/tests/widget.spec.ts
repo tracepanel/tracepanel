@@ -15,6 +15,7 @@ import {
   traceId,
 } from "../app.ts";
 import { expect, test } from "../fixtures.ts";
+import { trace } from "../seed.ts";
 
 async function posts(): Promise<Call> {
   return { status: 200, trace: await traceId("GET /api/posts"), queries: 14, totalMs: 5, issues: 1 };
@@ -394,6 +395,112 @@ test("Follow new goes from the open request straight to the next one: never the 
   // Its time ticks in its row ("1s ago", "2s ago"): one record shown, however often its row changed.
   const opened = shown.map(named).filter((each, at, all) => each !== all[at - 1]);
   expect(opened).toEqual(["posts", "error"]);
+});
+
+/** The recording's ids in the test of actions Follow new opens: its clicks (the second and third) stored by it. */
+const FOLLOWED_IDS = "01M4FWN";
+
+/** The recording's `nth` trace as the browser's SDK sends it once the action ended: a click named `label`. */
+async function storeClick(nth: number, label: string): Promise<void> {
+  const doc = trace("page", `/app/ › click "${label}"`, { "service.name": "shop-web" });
+  doc["id"] = `${FOLLOWED_IDS}${String(nth).padStart(19, "0")}`;
+  // Hours ago: no other test's list opens on it.
+  doc["start"] = Date.now() * 1000 - 3 * 3_600_000_000;
+  const response = await fetch(`${CONSOLE}api/ingest`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify([doc]),
+  });
+  expect(response.status).toBe(202);
+}
+
+test("Follow new goes from the open action straight to the next one once it is stored: never a placeholder while it runs", async ({
+  page,
+}) => {
+  await storeClick(2, "boom");
+  await openApp(page, { posts: await posts(), boom: await broken() }, { recording: true, ids: FOLLOWED_IDS });
+  await pill(page).click();
+  // The panel has the tab's history first: an action already in it when the panel loads is not new, not followed.
+  await expect(records(page)).toHaveText([/^view\s*\/app\//i]);
+  await page.getByRole("button", { name: "Do boom" }).click();
+  await expect(records(page).first()).toHaveText(/^click\s*"boom"/i);
+  await expect(records(page).first()).toHaveAttribute("aria-current", "true");
+  await expect(records(page).first()).toHaveAttribute("data-root", "");
+  // What the panel has open, each frame from here on: the open record's first row, and a placeholder while it loads.
+  const frame = await (await page.locator("iframe").elementHandle())?.contentFrame();
+  if (!frame) throw new Error("no panel");
+  await frame.evaluate(() => {
+    const shown: string[] = [];
+    (globalThis as unknown as { shown: string[] }).shown = shown;
+    const look = () => {
+      const open = document.querySelector(".tp-map-row[data-root]")?.textContent ?? "nothing open";
+      const seen = document.querySelector('.panel-wf [aria-busy="true"]') ? `loading · ${open}` : open;
+      if (shown.at(-1) !== seen) shown.push(seen);
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+
+  await page.getByRole("button", { name: "Do posts" }).click();
+  // Listed at once; its trace a while later, as the browser sends it once it ended.
+  await expect(records(page).filter({ hasText: /^click\s*"posts"/i })).toHaveCount(1);
+  await page.waitForTimeout(1200);
+  await storeClick(3, "posts");
+
+  await expect(records(page).first()).toHaveText(/^click\s*"posts"/i);
+  await expect(records(page).first()).toHaveAttribute("aria-current", "true");
+  await expect(records(page).first()).toHaveAttribute("data-root", "");
+  const shown = await frame.evaluate(() => (globalThis as unknown as { shown: string[] }).shown);
+  const named = (each: string) => each.replace(/^click\s*"boom".*/i, "boom").replace(/^click\s*"posts".*/i, "posts");
+  // Its time ticks in its row: one record shown, however often its row changed.
+  const opened = shown.map(named).filter((each, at, all) => each !== all[at - 1]);
+  expect(opened).toEqual(["boom", "posts"]);
+});
+
+test("a page's record keeps its status while a call it made is on its way to the agent", async ({ page }) => {
+  const home = await traceId("GET /");
+  // A call answered at once, its trace stored a moment later, as an app sends it once its request ended.
+  const late = trace("http", "GET /app/api/late", { "service.name": "shop-node", "http.method": "GET" });
+  late["start"] = Date.now() * 1000 - 3 * 3_600_000_000;
+  const call = { status: 200, trace: String(late["id"]), queries: 0, totalMs: 4 };
+  await openApp(
+    page,
+    { posts: await posts(), late: call },
+    { server: { status: 200, trace: home, queries: 1, totalMs: 12, runtime: "Go 1.26 · gin" } },
+  );
+  await pill(page).click();
+  await expect(records(page).first()).toHaveText(/^req\s*GET\s*\/.*200/i);
+  // The page's row each frame from here on: its status, or none.
+  const frame = await (await page.locator("iframe").elementHandle())?.contentFrame();
+  if (!frame) throw new Error("no panel");
+  await frame.evaluate(() => {
+    const seen: string[] = [];
+    (globalThis as unknown as { seen: string[] }).seen = seen;
+    const look = () => {
+      // Its closed row, or its open tree's first: the one named "GET /", not a call's "GET /app/api/…".
+      const row = [...document.querySelectorAll(".tp-record, .tp-map-row[data-root]")].find((each) =>
+        /GET\s*\/(?!app\/)/.test(each.textContent ?? ""),
+      );
+      const status = row ? (row.querySelector(".tp-status")?.textContent ?? "none") : "not listed";
+      if (seen.at(-1) !== status) seen.push(status);
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+
+  await page.getByRole("button", { name: "Load late" }).click();
+  await expect(records(page).filter({ hasText: "/app/api/late" })).toHaveCount(1);
+  await page.waitForTimeout(800);
+  const response = await fetch(`${CONSOLE}api/ingest`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify([late]),
+  });
+  expect(response.status).toBe(202);
+  await expect(records(page).filter({ hasText: "/app/api/late" })).toContainText(/\d+ ms/);
+
+  const seen = await frame.evaluate(() => (globalThis as unknown as { seen: string[] }).seen);
+  expect(seen.filter((each) => each !== "not listed")).toEqual([expect.stringContaining("200")]);
 });
 
 test("the rows name no app, from one app or more", async ({ page }) => {

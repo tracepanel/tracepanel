@@ -1820,9 +1820,9 @@ async fn compare_and_find_give_json_too() {
     assert_eq!(
         (&structured["before"], &structured["after"]),
         (
-            &json!({"id": N_PLUS_ONE, "duration_us": 27637, "sql": 151, "status": "ok", "issues": 3,
-                    "console_url": format!("http://127.0.0.1:8765/#/t/{N_PLUS_ONE}?tab=issues")}),
-            &json!({"id": FIXED, "duration_us": 6032, "sql": 2, "status": "ok", "issues": 0,
+            &json!({"id": N_PLUS_ONE, "duration_us": 27637, "sql": 151, "status": "ok", "http_status": 200,
+                    "issues": 3, "console_url": format!("http://127.0.0.1:8765/#/t/{N_PLUS_ONE}?tab=issues")}),
+            &json!({"id": FIXED, "duration_us": 6032, "sql": 2, "status": "ok", "http_status": 200, "issues": 0,
                     "console_url": format!("http://127.0.0.1:8765/#/t/{FIXED}?tab=tree")}),
         )
     );
@@ -3253,13 +3253,14 @@ async fn each_call_is_recorded_in_the_session_of_its_connection() {
                     "verdict": null, "summary": "151 → 2 SQL, 28 ms → 6 ms, 3 fixed",
                     "detail": {
                         "before": {
-                            "id": N_PLUS_ONE, "duration_us": 27_637, "sql": 151, "status": "ok", "issues": 3,
-                            "console_url": null,
+                            "id": N_PLUS_ONE, "duration_us": 27_637, "sql": 151, "status": "ok", "http_status": 200,
+                            "issues": 3, "console_url": null,
                         },
                         "after": {
                             "id": "01M4GPC1ESW50X1ZHJJ3ZNP7V3", "duration_us": 6_032, "sql": 2, "status": "ok",
-                            "issues": 0, "console_url": null,
+                            "http_status": 200, "issues": 0, "console_url": null,
                         },
+                        "issues": {"fixed": 3, "new": 0, "still": 0},
                     },
                     "traces": [N_PLUS_ONE, "01M4GPC1ESW50X1ZHJJ3ZNP7V3"],
                 },

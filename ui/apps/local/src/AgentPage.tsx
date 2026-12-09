@@ -369,7 +369,14 @@ function StepDetail({ call, session, source }: { call: AgentCall; session: Agent
   if (call.tool === "report") {
     parts.push(<Report key="report" detail={detail as ReportDetail} source={source} />);
   } else if (call.tool === "compare_traces" && isSide(detail["before"]) && isSide(detail["after"])) {
-    parts.push(<BeforeAfter key="numbers" before={detail["before"]} after={detail["after"]} />);
+    parts.push(
+      <BeforeAfter
+        key="numbers"
+        before={detail["before"]}
+        after={detail["after"]}
+        issues={detail["issues"] as IssueCounts | undefined}
+      />,
+    );
   }
   parts.push(<StepTraces key="traces" call={call} traces={session.traces} />);
   return <>{parts}</>;
@@ -393,6 +400,7 @@ function StepTraces({ call, traces }: { call: AgentCall; traces: AgentSessionDet
             selectedId={null}
             hrefFor={(id) => traceHref(id)}
             header={false}
+            nameMin={STEP_NAME_MIN}
           />
         </HiddenColumns.Provider>
       ) : null}
@@ -404,6 +412,9 @@ function StepTraces({ call, traces }: { call: AgentCall; traces: AgentSessionDet
     </div>
   );
 }
+
+/** The room a step's trace keeps for its name ("GET /api/catalog/products" whole), the numbers giving way first. */
+const STEP_NAME_MIN = 20;
 
 /** A step's traces on a phone: the columns that go so the name is read whole. */
 const NARROW_HIDDEN: ReadonlySet<string> = new Set(["when", "status", "queries", "issues", "app"]);
@@ -495,7 +506,7 @@ const NUMBER_COLUMNS: DataColumn<Row>[] = [
   {
     id: "change",
     label: "Change",
-    width: 6,
+    width: 8,
     num: true,
     required: true,
     className: (row) => (row.better === null ? "text-muted-foreground" : row.better ? "text-ok" : "text-error"),
@@ -508,8 +519,22 @@ function statusOf(side: Side): string {
   return numberOf(side, "http_status") ? String(numberOf(side, "http_status")) : String(side["status"] ?? "");
 }
 
+/** How the issues changed: fixed, new, still there (counts). */
+interface IssueCounts {
+  fixed: number;
+  new: number;
+  still: number;
+}
+
+/** "3 fixed", "1 new", "3 fixed, 1 new": as the report says it, never a percent; nothing when none changed. */
+function issuesChange(counts: IssueCounts | undefined): Pick<Row, "change" | "better"> {
+  if (!counts) return { change: "", better: null };
+  const said = [counts.fixed ? `${counts.fixed} fixed` : "", counts.new ? `${counts.new} new` : ""].filter(Boolean);
+  return { change: said.join(", "), better: counts.new ? false : counts.fixed ? true : null };
+}
+
 /** Before and after with their numbers: time, SQL, status, issues, as the report's table has them. */
-function BeforeAfter({ before, after }: { before: Side; after: Side }) {
+function BeforeAfter({ before, after, issues }: { before: Side; after: Side; issues?: IssueCounts | undefined }) {
   const row = (label: string, key: string, shown: (value: number) => string): Row => {
     const [old, now] = [numberOf(before, key), numberOf(after, key)];
     return {
@@ -530,7 +555,12 @@ function BeforeAfter({ before, after }: { before: Side; after: Side }) {
       change: "",
       better: null,
     },
-    row("Issues", "issues", String),
+    {
+      label: "Issues",
+      before: String(numberOf(before, "issues")),
+      after: String(numberOf(after, "issues")),
+      ...issuesChange(issues),
+    },
   ];
   return (
     <div className="max-w-[36rem]">
@@ -552,7 +582,7 @@ interface ReportDetail {
   endpoint?: string;
   before?: Side;
   after?: Side;
-  issues?: { fixed: number; new: number; still: number };
+  issues?: IssueCounts;
   files?: { report: string | null; before: string | null; after: string | null };
 }
 
@@ -571,7 +601,9 @@ function Report({ detail, source }: { detail: ReportDetail; source: DataSource }
       {detail.title && detail.title !== detail.endpoint ? (
         <h3 className="text-md font-semibold">{detail.title}</h3>
       ) : null}
-      {detail.before && detail.after ? <BeforeAfter before={detail.before} after={detail.after} /> : null}
+      {detail.before && detail.after ? (
+        <BeforeAfter before={detail.before} after={detail.after} issues={detail.issues} />
+      ) : null}
       {issues && issues.fixed + issues.new + issues.still > 0 ? (
         <p className="text-sm">
           Issues: <span className={cn(issues.fixed && "text-ok")}>{issues.fixed} fixed</span> ·{" "}

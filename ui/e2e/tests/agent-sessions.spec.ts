@@ -138,6 +138,9 @@ test("a session reads top to bottom: each call a step, with its verdict, traces,
   const compare = steps.nth(2);
   await expect(compare).toContainText("151 → 2 SQL");
   await expect(compare.getByRole("row", { name: /SQL queries/ })).toContainText("-99%");
+  // The status as the terminal says it, the issues as counts: never a percent of them.
+  await expect(compare.getByRole("row", { name: /Status/ })).toHaveText(/^Status\s*200\s*200\s*$/);
+  await expect(compare.getByRole("row", { name: /Issues/ })).toHaveText(/^Issues\s*3\s*0\s*3 fixed$/);
   // At 1440 px the page's column has room for every number: Change stays.
   await expect(compare.getByRole("columnheader", { name: "Change", exact: true })).toBeVisible();
 
@@ -185,6 +188,22 @@ test("a session in a narrow window keeps its numbers and its traces' paths", asy
   await expect(path).toBeVisible();
   expect(await path.evaluate((text) => text.scrollWidth <= Math.ceil(text.getBoundingClientRect().width))).toBe(true);
 });
+
+for (const width of [1000, 1920]) {
+  test(`a session in a ${width} px window keeps its traces' paths whole, the numbers giving way`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`/#/agent/${session}`);
+    const steps = page.getByRole("list", { name: "Session timeline" }).locator(":scope > li");
+    const paths = steps.getByRole("link", { name: /^GET \/agent\// }).locator(".tp-map-text, .truncate");
+
+    await expect(steps).toHaveCount(5);
+    await expect(paths.first()).toBeVisible();
+    const cut = await paths.evaluateAll((texts) =>
+      texts.filter((text) => text.scrollWidth > text.clientWidth).map((text) => text.textContent),
+    );
+    expect(cut).toEqual([]);
+  });
+}
 
 test("the traces an agent made carry its mark; a session's traces are a search away", async ({ page }) => {
   await page.goto("/#/traces?q=by%3Aagent");
