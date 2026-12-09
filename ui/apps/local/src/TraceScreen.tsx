@@ -351,6 +351,28 @@ function loadTrace({ id, source, retries, onItsWay, show }: Loading): () => void
   };
 }
 
+/** Traces loaded before their screen opens (preloadTrace): the screen shows one at once, with no placeholder first. */
+const PRELOADED = new Map<string, Trace>();
+
+/** The most traces kept loaded ahead: Follow new's next one, and a few it moved past before they opened. */
+const PRELOADED_KEPT = 4;
+
+/**
+ * Loads trace `id` ahead of its screen: Follow new opens the next request with its trace there, the one on screen
+ * staying until then, not a placeholder in between. Settles either way: one that isn't there loads as ever.
+ */
+export async function preloadTrace(source: DataSource, id: string): Promise<void> {
+  const trace = await source.getTrace(id).catch(() => null);
+  if (!trace) return;
+  PRELOADED.set(id, trace);
+  for (const key of PRELOADED.keys()) if (PRELOADED.size > PRELOADED_KEPT) PRELOADED.delete(key);
+}
+
+function preloaded(id: string): { id: string; value: Loaded } | undefined {
+  const trace = PRELOADED.get(id);
+  return trace ? { id, value: trace } : undefined;
+}
+
 /**
  * The trace, once loaded (null when it is gone), retried briefly while it may not be stored yet, and for as long as
  * it is on its way (`arriving`): it shows the moment it is stored. The trace on screen stays until the next one is
@@ -363,7 +385,7 @@ function useTrace(
   variant: TraceScreenProps["variant"],
   arriving: boolean | undefined,
 ): Loaded | undefined {
-  const [loaded, setLoaded] = useState<{ id: string; value: Loaded } | undefined>(undefined);
+  const [loaded, setLoaded] = useState<{ id: string; value: Loaded } | undefined>(() => preloaded(id));
   const waiting = useRef(arriving);
   waiting.current = arriving;
   // Stored at last, as the list says: asked for again at once.
@@ -371,8 +393,18 @@ function useTrace(
   const have = holds(loaded, id);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new `onLoaded` is no new trace to load.
   useEffect(() => {
-    // Loaded already: the list catching up with the store is no reason to load it again.
-    if (have) return;
+    // Loaded already: the list catching up with the store is no reason to load it again. Loaded ahead: told so once.
+    if (have) {
+      if (PRELOADED.delete(id)) onLoaded?.(traceOf(loaded?.value));
+      return;
+    }
+    const ahead = PRELOADED.get(id);
+    if (ahead) {
+      PRELOADED.delete(id);
+      setLoaded({ id, value: ahead });
+      onLoaded?.(ahead);
+      return;
+    }
     // A request still in flight has the widget's id until its answer names its trace: nothing to ask for yet.
     if (id.startsWith("~")) {
       setLoaded({ id, value: "arriving" });

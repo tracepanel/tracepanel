@@ -300,6 +300,17 @@ export function followTarget(rows: readonly TraceRow[]): string | undefined {
   return groupOrRequest(rows, latest.trace.id);
 }
 
+/**
+ * Whether Follow new opens `id` yet: a view or an action at once (running, then on its way, it says so); a request
+ * once the agent stored it. One still in flight has no trace id to open, and one just answered no trace to show yet:
+ * the record open stays on screen until the new one can take its place, never the tab's page in between, nor a
+ * placeholder.
+ */
+export function followReady(rows: readonly TraceRow[], stored: ReadonlySet<string>, id: string | undefined): boolean {
+  if (!id || inFlight(id)) return false;
+  return stored.has(id) || rows.find((row) => row.trace.id === id)?.trace.kind === "page";
+}
+
 /** The view or action heading the newest rows; else the request itself. */
 function groupOrRequest(rows: readonly TraceRow[], request: string): string {
   const head = [...rows].reverse().find((row) => row.depth === 0);

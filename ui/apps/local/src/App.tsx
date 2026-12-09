@@ -56,7 +56,7 @@ import {
   useShownKinds,
   writeFollow,
 } from "./panelList";
-import { arrivingIn, followTarget, inOrder, pageScope, runningIn, withRuns } from "./panelRows";
+import { arrivingIn, followReady, followTarget, inOrder, pageScope, runningIn, withRuns } from "./panelRows";
 import { base, source } from "./panelSource";
 import {
   DetailsSplitter,
@@ -75,7 +75,7 @@ import { ShareAction } from "./ShareDialog";
 import { ThemeToggle } from "./Sidebar";
 import { ScopeProvider } from "./scope";
 import { tabOf } from "./TracePage";
-import { TraceLoading, TraceScreen } from "./TraceScreen";
+import { preloadTrace, TraceLoading, TraceScreen } from "./TraceScreen";
 import { SwitchUser } from "./UserSwitcher";
 import { settledIn, withLoads, withoutFlying, withViewCalls } from "./viewCalls";
 
@@ -188,13 +188,15 @@ function usePanelView(route: Route, id: string | null, slice: Readonly<Record<st
 }
 
 /**
- * Follow new: opens each request that arrives. The history the panel opens with is what was already there, not a new
- * request: the request a link asked for (the pill's card) stays on screen. Only requests that arrive after it are
- * followed.
+ * Follow new: opens each request that arrives, once it can be opened (`ready`, followReady): until then the record
+ * open stays. The history the panel opens with is what was already there, not a new request: the request a link
+ * asked for (the pill's card) stays on screen. Only requests that arrive after it are followed.
  */
-function useFollowNew(follow: boolean, latest: string | undefined, loaded: boolean): void {
+function useFollowNew(follow: boolean, latest: string | undefined, ready: boolean, loaded: boolean): void {
   const followed = useRef(latest);
   const seeded = useRef(loaded);
+  // The request being loaded ahead to be opened: a newer one, or Follow new turned off, takes its place.
+  const opening = useRef<string | null>(null);
   useEffect(() => {
     if (!seeded.current) {
       if (!loaded) return;
@@ -202,9 +204,20 @@ function useFollowNew(follow: boolean, latest: string | undefined, loaded: boole
       followed.current = latest;
       return;
     }
-    if (follow && latest && latest !== followed.current) go({ name: "trace", id: latest });
+    if (!follow) opening.current = null;
+    if (!ready) return;
+    if (follow && latest && latest !== followed.current) {
+      const id = latest;
+      opening.current = id;
+      // Its trace loaded first: it takes the open one's place at once, no placeholder between them.
+      preloadTrace(source, id).then(() => {
+        if (opening.current !== id) return;
+        opening.current = null;
+        go({ name: "trace", id });
+      });
+    }
     followed.current = latest;
-  }, [follow, latest, loaded]);
+  }, [follow, latest, ready, loaded]);
 }
 
 /**
@@ -857,7 +870,7 @@ function PanelApp({ route }: { route: Route }) {
   const tabRows = inOrder(split, rows);
   const followRows = split ? tabRows : pageRows;
   const latestChild = followTarget(followRows);
-  useFollowNew(follow, latestChild, history !== null);
+  useFollowNew(follow, latestChild, followReady(followRows, stored, latestChild), history !== null);
   useEscapeCloses();
 
   const selectedKind = listed.find((row) => row.trace.id === selectedId)?.trace.kind;
