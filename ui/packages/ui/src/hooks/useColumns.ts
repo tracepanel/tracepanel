@@ -11,6 +11,11 @@ export interface ColumnSpec {
    * name and where it came from say more than its share) or less (a few short words). None: the table's usual least.
    */
   min?: number;
+  /**
+   * Its `min` kept whole however narrow the table, not cut to a share of it: every other column that may go goes
+   * first (a few rows read for their names, an agent's step).
+   */
+  firm?: boolean;
   /** Hidden until the reader shows it from the columns menu. */
   hidden?: boolean;
   /** Always shown: the menu doesn't offer to hide it. */

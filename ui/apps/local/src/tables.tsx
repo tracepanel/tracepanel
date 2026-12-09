@@ -158,7 +158,8 @@ function TraceApp({ service }: { service: string }) {
  * scale of the typical longest listed (the 90th percentile: one far longer doesn't flatten the rest, it reaches the
  * end), as the panel's records have theirs.
  */
-function traceColumns(items: readonly TraceSummary[], wide: boolean, nameMin?: number): DataColumn<TraceSummary>[] {
+function traceColumns(items: readonly TraceSummary[], wide: boolean, whole: boolean): DataColumn<TraceSummary>[] {
+  if (whole) return wholeNameColumns(items);
   const times = items.map((trace) => trace.duration).sort((a, b) => a - b);
   const longest = Math.max(1, times[Math.floor((times.length - 1) * 0.9)] ?? 1);
   // A task's state ("● failure") is longer than a request's status ("● 200"): its column as wide as it takes.
@@ -168,13 +169,54 @@ function traceColumns(items: readonly TraceSummary[], wide: boolean, nameMin?: n
       const width = wide ? 8.5 : (column.width ?? 6.75);
       return { ...column, width, cell: (trace: TraceSummary) => <TraceTime trace={trace} longest={longest} /> };
     }
-    if (nameMin !== undefined && column.id === "trace") return { ...column, min: nameMin };
-    if (nameMin !== undefined && column.id === "when") return { ...column, drop: 0.25 };
     return column.id === "status" && states ? { ...column, width: 8 } : column;
   });
+  return withApp(items, columns);
+}
+
+/** The app's column after the name, where the rows come from more than one app. */
+function withApp(items: readonly TraceSummary[], columns: DataColumn<TraceSummary>[]): DataColumn<TraceSummary>[] {
   if (new Set(items.map((trace) => trace.service)).size < 2) return columns;
   const [trace, ...rest] = columns;
   return trace ? [trace, APP_COLUMN, ...rest] : columns;
+}
+
+/**
+ * A few rows read for what they are (an agent's step): the name takes every bit of room the others leave and keeps
+ * what it takes whole, the other columns going for it, the least telling first (When last); the time stays, as wide
+ * as its value, without a bar (a step's two traces are no scale). Issues only where a row has one.
+ */
+function wholeNameColumns(items: readonly TraceSummary[]): DataColumn<TraceSummary>[] {
+  const states = items.some((trace) => trace.task_state);
+  const issues = items.some((trace) => trace.issue_kinds?.length);
+  const columns = TRACE_COLUMNS.flatMap((column): DataColumn<TraceSummary>[] => {
+    switch (column.id) {
+      case "trace":
+        return [{ ...column, min: Math.max(...items.map(nameRem)), firm: true }];
+      case "duration":
+        return [{ ...column, width: 6.5, required: true }];
+      case "status":
+        return [states ? { ...column, width: 8 } : column];
+      case "issues":
+        return issues ? [column] : [];
+      case "when":
+        return [{ ...column, drop: 0.25 }];
+      default:
+        return [column];
+    }
+  });
+  return withApp(items, columns);
+}
+
+/**
+ * What a trace's name takes in its cell, in rem: its badge, its text in monospace (0.6 of its 0.875rem a character,
+ * the dark theme's, the larger), the agent's mark, the gaps between and the cell's sides; a little over rather than
+ * cut short.
+ */
+function nameRem(trace: TraceSummary): number {
+  const operation = graphqlOperation(trace);
+  const text = operation ?? sourceText(trace.kind, trace.path ?? null, trace.name);
+  return 2.75 + 4.5 + 0.625 + text.length * 0.53 + (trace.agent ? 4.625 : 0) + 0.5;
 }
 
 /** A trace's time and its bar: slow for what it is (isSlow) in amber, as its record in the panel. */
@@ -206,7 +248,7 @@ export function TracesTable({
   hrefFor,
   newIds,
   header = true,
-  nameMin,
+  wholeNames = false,
 }: {
   table: string;
   items: readonly TraceSummary[];
@@ -218,15 +260,15 @@ export function TracesTable({
   /** The column titles; off for a few rows under what says what they are (an agent's step). */
   header?: boolean | undefined;
   /**
-   * The least room the name keeps, in rem, the other columns left out for it first (When too): a few rows read for
-   * what they are (an agent's step), not scanned by their numbers.
+   * The names whole where the room lets them, the other columns left out for them first (When too): a few rows read
+   * for what they are (an agent's step), not scanned by their numbers.
    */
-  nameMin?: number | undefined;
+  wholeNames?: boolean | undefined;
 }) {
   // A phone: no room for the bars (app.css hides them below 1100px), the column is the time's alone.
   const wide = !useMedia("(max-width: 40rem)");
   return (
-    <DataTable table={table} columns={traceColumns(items, wide, nameMin)} header={header} stickyHeader={header}>
+    <DataTable table={table} columns={traceColumns(items, wide, wholeNames)} header={header} stickyHeader={header}>
       {({ cells }) =>
         items.map((trace) => (
           <Tr

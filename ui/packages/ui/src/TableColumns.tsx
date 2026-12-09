@@ -278,11 +278,12 @@ function wantedWidth(columns: Columns, spec: ColumnSpec, rem: number, type: Head
 
 /**
  * What the column that takes the rest keeps at least, in px: on a narrow screen (a phone) never more than its share
- * of the room, so the name column stays and the other columns go instead.
+ * of the room, so the name column stays and the other columns go instead; a `firm` one never more than the room.
  */
 function restMin(spec: ColumnSpec | undefined, rem: number, room = 0): number {
   const least = spec?.min === undefined ? MIN_REST : spec.min * rem;
-  return room > 0 ? Math.min(least, Math.round(room * REST_SHARE)) : least;
+  if (room <= 0) return least;
+  return Math.min(least, spec?.firm ? room : Math.round(room * REST_SHARE));
 }
 
 /**
