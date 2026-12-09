@@ -551,7 +551,7 @@ fn with_silent(mut answer: String, silent: &[Unanswered]) -> String {
     if let Some(agents) = agents(true) {
         note.push_str(&format!(
             "\nnote: the agent of {agents} didn't answer: it has stopped, and its traces down the chain are left \
-             out until its app runs again"
+             out until it runs again"
         ));
     }
     if let Some(agents) = agents(false) {

@@ -3585,7 +3585,7 @@ first error: +0.2 ms error library-api app.db: no author 1
 
     let note = format!(
         "note: the agent of library-api ({console}) didn't answer: it has stopped, and its traces down the chain are \
-         left out until its app runs again
+         left out until it runs again
 note: the agent of billing ({hung_console}) didn't answer in time: its traces down the chain are left out"
     );
     assert!(first.ends_with(&format!("\n{note}")), "{first}");
@@ -3635,7 +3635,7 @@ warning 1 · info 1 · by app: library-bff 2
     assert!(
         again.ends_with(&format!(
             "\nnote: the agent of library-api ({console}) didn't answer: it has stopped, and its traces down the chain \
-             are left out until its app runs again"
+             are left out until it runs again"
         )),
         "{again}"
     );

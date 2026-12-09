@@ -215,7 +215,7 @@ fn an_agent_that_stopped_is_said_by_each_mcp_server_after_it() {
     let after_stop = get_trace(&gateway, &cache);
     let note = format!(
         "note: the agent of payments ({console}) didn't answer: it has stopped, and its traces down the chain are left \
-         out until its app runs again"
+         out until it runs again"
     );
 
     assert!(stopped(&cache, pid));
@@ -261,7 +261,7 @@ fn an_agent_that_stopped_is_said_by_each_mcp_server_after_it() {
     let second = get_trace(&gateway, &cache);
     let note = format!(
         "note: the agent of payments ({console}) didn't answer: it has stopped, and its traces down the chain are left \
-         out until its app runs again"
+         out until it runs again"
     );
 
     assert!(stopped(&cache, pid));
