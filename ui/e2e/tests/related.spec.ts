@@ -181,6 +181,63 @@ test("a call's trace that came whole opens under the call: the other app's own r
   await expect(app).toHaveAttribute("aria-expanded", "false");
 });
 
+test("a call another project's trace made opens under it too: a chain through three projects", async ({ page }) => {
+  // The posts service's trace (another project) called the payments service (a third): its agent's neighbours
+  // answered, and the payments trace comes nested under the posts trace's row, whole.
+  const served = await (await page.request.get(`/api/traces/${await traceId("GET /api/posts")}`)).json();
+  const root = served.spans.find((span: Record<string, unknown>) => span["parent_id"] === null);
+  const pay = {
+    ...root,
+    id: "PAYCALL",
+    // biome-ignore lint/style/useNamingConvention: the trace format.
+    parent_id: root.id,
+    kind: "http.client",
+    name: "POST 127.0.0.1/pay",
+    attrs: { "url.full": "http://127.0.0.1:9200/pay", "w3c.span_id": "00f067aa0ba902c8" },
+  };
+  const posts = { ...served, id: "01M4R1ER9RWER0QHV07BJDSZ7Y", spans: [...served.spans, pay] };
+  posts.attrs = { ...served.attrs, "service.name": "posts" };
+  const payment = {
+    ...served,
+    id: "01M4R1ER9RWER0QHV07BJDSZ7X",
+    name: "POST /pay",
+    attrs: { ...served.attrs, "service.name": "payments" },
+  };
+  await page.route("**/api/traces/*/related", async (route) => {
+    const related = await (await route.fetch()).json();
+    const trace = await (await page.request.get(route.request().url().replace("/related", ""))).json();
+    const call = trace.spans.find((span: { kind: string }) => span.kind === "rabbitmq");
+    const summary = related.delivered[0];
+    related.remote_calls = [
+      {
+        // biome-ignore lint/style/useNamingConvention: the API's wire format.
+        span_id: call.id,
+        trace: { ...summary, id: posts.id, name: "GET /api/posts" },
+        console: "http://127.0.0.1:9999/",
+        project: "posts-service",
+        // biome-ignore-start lint/style/useNamingConvention: the API's wire format.
+        remote_calls: [
+          {
+            span_id: pay.id,
+            trace: { ...summary, id: payment.id, name: "POST /pay" },
+            console: "http://127.0.0.1:9998/",
+            project: "payments",
+          },
+        ],
+        // biome-ignore-end lint/style/useNamingConvention: the API's wire format.
+      },
+    ];
+    related.call_traces = { [posts.id]: posts, [payment.id]: payment };
+    await route.fulfill({ json: related });
+  });
+  await page.goto(`/#/traces?q=${encodeURIComponent("route:/api/books/announce")}`);
+  await page.getByRole("main").getByRole("table").getByRole("link").first().click();
+  const paid = page.getByRole("button", { name: /^POST \/pay served by/ });
+
+  await expect(paid).toBeVisible();
+  await expect(paid).toContainText("payments");
+});
+
 test("a record in the call tree shows where it was logged, its attributes", async ({ page }) => {
   await page.goto(`/#/traces?q=${encodeURIComponent("route:/api/books/announce")}`);
   await page.getByRole("main").getByRole("table").getByRole("link").first().click();

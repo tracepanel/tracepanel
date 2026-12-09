@@ -38,7 +38,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tracepanel_store_local::{Chain, Neighbours, Reader, Remote, ServedCalls};
+use tracepanel_store_local::{Calls, Chain, Neighbours, Reader, Remote, ServedCalls};
 
 const INSTRUCTIONS: &str = "Tracepanel records what the app does on each request, task and command: SQL, errors, \
     logs, timings; and finds issues in it (N+1 and duplicate queries, slow queries, long transactions, exceptions) \
@@ -106,10 +106,11 @@ impl Server {
         self
     }
 
-    /// Other projects' traces for the calls of trace `id` that no trace here answered: their agents asked.
-    pub(crate) fn served(&self, id: &str) -> ServedCalls {
+    /// Other projects' traces for the calls of a trace no trace here answered, or of another project's trace: their
+    /// agents asked.
+    pub(crate) fn served(&self, calls: Calls) -> ServedCalls {
         match &self.neighbours {
-            Some(neighbours) => neighbours.served(&self.reader, id),
+            Some(neighbours) => neighbours.served(&self.reader, calls),
             None => Ok(Vec::new()),
         }
     }
@@ -120,7 +121,7 @@ impl Server {
         id: &str,
         whole: bool,
     ) -> Result<Option<Chain>, tracepanel_store_local::Error> {
-        self.reader.chain(id, whole, &|owner| self.served(owner))
+        self.reader.chain(id, whole, &|calls| self.served(calls))
     }
 
     /// The other projects' agents asked since `since` that didn't answer in time: (project, console).

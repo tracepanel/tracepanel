@@ -2379,15 +2379,7 @@ components:
           description: >-
             The traces another project's agent on this machine has for this trace's calls no trace here answered,
             asked by the W3C ids they carried: each with the call's span here, and that project's console.
-          items:
-            type: object
-            additionalProperties: false
-            required: [span_id, trace, console, project]
-            properties:
-              span_id: { type: string, description: The call's span in this trace. }
-              trace: { $ref: "#/components/schemas/TraceSummary" }
-              console: { type: string, description: "The other project's console, http://127.0.0.1:PORT/." }
-              project: { type: string, description: The other project's folder name. }
+          items: { $ref: "#/components/schemas/RemoteCall" }
         call_traces:
           type: object
           description: >-
@@ -2410,6 +2402,22 @@ components:
           description: >-
             For a task run in a workflow (it has task.parent_id, task.root_id, task.group_id, task.depends_on or
             task.callback, or another run names its task.id): the runs around it. Absent otherwise.
+    RemoteCall:
+      type: object
+      description: Another project's trace for a call, as its agent on this machine answered.
+      additionalProperties: false
+      required: [span_id, trace, console, project]
+      properties:
+        span_id: { type: string, description: The call's span in the trace that made it. }
+        trace: { $ref: "#/components/schemas/TraceSummary" }
+        console: { type: string, description: "The other project's console, http://127.0.0.1:PORT/." }
+        project: { type: string, description: The other project's folder name. }
+        remote_calls:
+          type: array
+          description: >-
+            The traces other projects' agents have for this trace's own calls, asked in turn (its whole trace and
+            theirs are in the call_traces of the links that list it): a chain through a third project.
+          items: { $ref: "#/components/schemas/RemoteCall" }
     Workflow:
       type: object
       description: >-

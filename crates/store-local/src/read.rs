@@ -1218,16 +1218,20 @@ impl Reader {
         let mut order = Vec::new();
         let mut docs = serde_json::Map::new();
         let mut related = serde_json::Map::new();
-        for member in &chain.members {
+        let rows = remote_rows(&chain);
+        for (member, row) in chain.members.iter().zip(&rows) {
             let id = member.id().to_owned();
             docs.insert(
                 id.clone(),
                 stored(shifted(member.doc.clone(), -member.shift), values),
             );
-            // Another project's trace has no links here: it is listed under the call that reached it.
+            // Another project's trace has no links here: it is listed under the call that reached it, and the traces
+            // its own calls reached under it in turn.
             match (&member.row, member.parent) {
-                (Some(row), Some(parent)) => {
-                    remote_call(&mut related, chain.members[parent].id(), row)
+                (Some(_), Some(parent)) => {
+                    if let Some(row) = row {
+                        remote_call(&mut related, chain.members[parent].id(), row);
+                    }
                 }
                 _ => {
                     let links = self.related(&id)?;
@@ -1671,6 +1675,37 @@ fn runtime_label(
 const SNAPSHOT_FORMAT: i64 = 1;
 /// A trace and at most this many linked to it, the trace itself included.
 const SNAPSHOT_TRACES: usize = 100;
+
+/// Each member's row as the console lists it under its call: another project's with the rows of the traces its own
+/// calls reached (`remote_calls`), as the console's links nest them; none for this project's.
+fn remote_rows(chain: &Chain) -> Vec<Option<Value>> {
+    let mut rows: Vec<Option<Value>> = chain
+        .members
+        .iter()
+        .map(|member| member.row.clone())
+        .collect();
+    // Deepest first: a row has its own under it before it goes under its parent's.
+    for at in (1..rows.len()).rev() {
+        let Some(parent) = chain.members[at].parent else {
+            continue;
+        };
+        if chain.members[parent].project.is_none() || rows[parent].is_none() {
+            continue;
+        }
+        let Some(row) = rows[at].take() else {
+            continue;
+        };
+        if let Some(Value::Object(above)) = &mut rows[parent]
+            && let Some(calls) = above
+                .entry("remote_calls")
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+        {
+            calls.insert(0, row);
+        }
+    }
+    rows
+}
 
 /// Another project's trace in a snapshot's links of the trace whose call reached it, as the console lists it.
 fn remote_call(related: &mut serde_json::Map<String, Value>, owner: &str, row: &Value) {

@@ -3326,7 +3326,9 @@ async fn a_chain_goes_on_into_another_projects_store_through_its_agent() {
     let (unfollowed, _) = tool(&alone, "list_calls", json!({"trace": id})).await;
     let reader = tracepanel_store_local::Reader::new(&tracepanel_store_local::path_in(&bff));
     let asking = tracepanel_server::neighbors::Asking::except_store(&bff);
-    let remote = |owner: &str| tracepanel_store_local::Neighbours::served(&asking, &reader, owner);
+    let remote = |calls: tracepanel_store_local::Calls| {
+        tracepanel_store_local::Neighbours::served(&asking, &reader, calls)
+    };
     let shared = tracepanel_server::snapshot_data(&reader, &id, false, &remote)
         .unwrap()
         .unwrap();

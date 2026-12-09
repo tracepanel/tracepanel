@@ -44,6 +44,9 @@ pub const CHAIN_LEVELS: usize = 6;
 pub const CHAIN_TRACES: usize = 60;
 /// The most calls of one trace whose traces come into the chain (an N+1 of 36 calls to a service comes whole).
 pub const CALL_TRACES: usize = 50;
+/// How long a chain goes on asking the other projects' agents about the calls of their traces (a chain from one
+/// project through a second into a third): past it, the calls left are left out.
+pub const CHAIN_ASK_TIME: std::time::Duration = std::time::Duration::from_secs(2);
 /// The most records a scope lists.
 pub const SCOPE_LOGS: usize = 5_000;
 /// The slices of a scope's time its records are counted in, by level.
@@ -111,17 +114,32 @@ pub struct Served {
     /// How the call tree lists it under the call (an entry of `remote_calls`): its summary, the call's span, that
     /// project and its console.
     pub row: Value,
+    /// Its own calls no trace in that project answered, as its agent said them: the other agents are asked about
+    /// them in turn, down the chain. None from an agent before 0.18.
+    pub calls: Vec<W3cCall>,
+}
+
+/// A call that carried a trace on to another app: its W3C trace id, its W3C span id, and its span's id in the trace.
+pub type W3cCall = (String, String, String);
+
+/// Whose calls the other projects' agents are asked about.
+#[derive(Clone, Copy, Debug)]
+pub enum Calls<'a> {
+    /// A trace here: its calls no trace here answered (`Reader::unanswered_calls`).
+    Of(&'a str),
+    /// Another project's trace: the calls its agent said no trace there answered.
+    These(&'a [W3cCall]),
 }
 
 /// Other projects' traces for the calls of a trace no trace here answered: their agents asked (`Neighbours`), or
 /// none (`no_remote`).
-pub type Remote<'a> = &'a dyn Fn(&str) -> ServedCalls;
+pub type Remote<'a> = &'a dyn Fn(Calls) -> ServedCalls;
 
 /// The agents of the other projects on this machine, as the console and the MCP server both ask them: which of their
 /// traces served the calls of a trace no trace here answered.
 pub trait Neighbours: Send + Sync {
-    /// Their traces for the calls of trace `id` that no trace here answered (what a `Remote` answers).
-    fn served(&self, reader: &Reader, id: &str) -> ServedCalls;
+    /// Their traces for these calls (what a `Remote` answers).
+    fn served(&self, reader: &Reader, calls: Calls) -> ServedCalls;
     /// The projects whose agent was to be asked since `since` and didn't answer in time, with their consoles.
     fn silent_since(&self, since: std::time::Instant) -> Vec<(String, String)>;
 }
@@ -129,11 +147,11 @@ pub trait Neighbours: Send + Sync {
 /// What `Remote` answers: a failed read of the store fails the chain, it doesn't look like no calls.
 pub type ServedCalls = rusqlite::Result<Vec<Served>>;
 
-/// A trace found for a call: the call's span id, the trace, and for another project's its name and row.
-type Found = (String, Value, Option<(String, Value)>);
+/// A trace found for a call: the call's span id, the trace, and for another project's its name, row and own calls.
+type Found = (String, Value, Option<(String, Value, Vec<W3cCall>)>);
 
 /// No other agents to ask.
-pub fn no_remote(_: &str) -> ServedCalls {
+pub fn no_remote(_: Calls) -> ServedCalls {
     Ok(Vec::new())
 }
 
@@ -321,8 +339,9 @@ impl Reader {
     }
 
     /// The trace, and with `whole` every trace down the chain of its calls (each on its call's clock, so on this
-    /// trace's): level by level, up to `CHAIN_LEVELS` down, `CHAIN_TRACES` in all, a trace met twice once. None when
-    /// the trace isn't stored.
+    /// trace's): level by level, up to `CHAIN_LEVELS` down, `CHAIN_TRACES` in all, a trace met twice once. Another
+    /// project's trace goes on through the calls its agent said no trace there answered, the agents asked about them
+    /// in turn (each call once, for `CHAIN_ASK_TIME`). None when the trace isn't stored.
     pub fn chain(&self, id: &str, whole: bool, remote: Remote) -> rusqlite::Result<Option<Chain>> {
         let Some(doc) = self.document(id)? else {
             return Ok(None);
@@ -344,34 +363,62 @@ impl Reader {
             return Ok(Some(chain));
         }
         let mut seen: HashSet<String> = HashSet::from([id.to_owned()]);
+        // The calls of other projects' traces, by member, and those the agents were asked about: each once.
+        let mut onward: HashMap<usize, Vec<W3cCall>> = HashMap::new();
+        let mut asked: HashSet<(String, String)> = HashSet::new();
+        let started = std::time::Instant::now();
         let mut next = 0;
         while next < chain.members.len() {
             let at = next;
             next += 1;
             let member = &chain.members[at];
-            // Another project's trace has no links here; the deepest level's calls stay out.
-            if member.project.is_some() || member.level >= CHAIN_LEVELS {
+            // The deepest level's calls stay out.
+            if member.level >= CHAIN_LEVELS {
                 continue;
             }
             let (level, owner) = (member.level + 1, member.id().to_owned());
             let mut found: Vec<Found> = Vec::new();
-            let calls = self.served_calls(&owner)?;
-            let mut left_out = calls.len().saturating_sub(CALL_TRACES);
-            for (child, via) in calls.into_iter().take(CALL_TRACES) {
-                if seen.contains(&child) {
+            let mut left_out = 0;
+            let served = if member.project.is_some() {
+                // Another project's trace has no links here: its agent said which of its calls no trace there
+                // answered, and the agents are asked about those.
+                let calls: Vec<W3cCall> = onward
+                    .remove(&at)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(trace, span, _)| asked.insert((trace.clone(), span.clone())))
+                    .collect();
+                if calls.is_empty() {
                     continue;
                 }
-                if let Some(doc) = self.document(&child)? {
-                    found.push((via, doc, None));
+                if started.elapsed() >= CHAIN_ASK_TIME {
+                    chain.left_out += calls.len();
+                    chain.capped = true;
+                    continue;
                 }
-            }
-            let served = remote(&owner)?;
-            if !served.is_empty() {
-                // The other agents were asked for the first CALL_TRACES calls (`unanswered_calls`): the rest count.
-                left_out += self.unanswered_total(&owner)?.saturating_sub(CALL_TRACES);
-            }
+                remote(Calls::These(&calls))?
+            } else {
+                let calls = self.served_calls(&owner)?;
+                left_out += calls.len().saturating_sub(CALL_TRACES);
+                for (child, via) in calls.into_iter().take(CALL_TRACES) {
+                    if seen.contains(&child) {
+                        continue;
+                    }
+                    if let Some(doc) = self.document(&child)? {
+                        found.push((via, doc, None));
+                    }
+                }
+                let served = remote(Calls::Of(&owner))?;
+                if !served.is_empty() {
+                    // The other agents were asked for the first CALL_TRACES calls (`unanswered_calls`): the rest
+                    // count.
+                    left_out += self.unanswered_total(&owner)?.saturating_sub(CALL_TRACES);
+                }
+                served
+            };
             for served in served {
-                found.push((served.via, served.doc, Some((served.project, served.row))));
+                let remote = (served.project, served.row, served.calls);
+                found.push((served.via, served.doc, Some(remote)));
             }
             for (via, doc, remote) in found {
                 let child = field::id(&doc).to_owned();
@@ -385,14 +432,21 @@ impl Reader {
                 let shift = chain.members[at]
                     .span(&via)
                     .map_or(0, |call| shift_into(call, &doc));
+                let (project, row) = match remote {
+                    Some((project, row, calls)) => {
+                        onward.insert(chain.members.len(), calls);
+                        (Some(project), Some(row))
+                    }
+                    None => (None, None),
+                };
                 chain.members.push(Member {
                     doc: shifted(doc, shift),
                     parent: Some(at),
                     via: Some(via),
                     level,
                     shift,
-                    project: remote.as_ref().map(|(project, _)| project.clone()),
-                    row: remote.map(|(_, row)| row),
+                    project,
+                    row,
                 });
             }
             chain.left_out += left_out;

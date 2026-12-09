@@ -193,7 +193,7 @@ fn write_snapshots(
     for (side, doc) in docs {
         let id = text(doc, "id");
         // The console's Share file of the trace, with the other projects' traces down its calls.
-        let remote = |owner: &str| server.served(owner);
+        let remote = |calls: tracepanel_store_local::Calls| server.served(calls);
         let page = file(&server.reader, id, server.values, None, &remote)?
             .ok_or_else(|| format!("trace {id} is no longer stored"))?;
         let path = folder.join(format!("{name}-{side}.html"));

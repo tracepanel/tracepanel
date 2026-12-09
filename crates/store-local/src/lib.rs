@@ -39,8 +39,9 @@ pub use read::{Page, ReadError, Reader};
 /// The store's errors (SQLite's).
 pub use rusqlite::Error;
 pub use scope::{
-    CALL_TRACES, CHAIN_LEVELS, CHAIN_TRACES, Chain, Member, Neighbours, Remote, SCOPE_LOGS, Scope,
-    Selection, Served, ServedCalls, call_summary, chain_issues, log_summary, no_remote,
+    CALL_TRACES, CHAIN_ASK_TIME, CHAIN_LEVELS, CHAIN_TRACES, Calls, Chain, Member, Neighbours,
+    Remote, SCOPE_LOGS, Scope, Selection, Served, ServedCalls, W3cCall, call_summary, chain_issues,
+    log_summary, no_remote,
 };
 pub use stats::{SLOW_ACTION_US, SLOW_REQUEST_US, SLOW_VIEW_US, slow_from, slow_rule, stats};
 pub use tracepanel_analysis::calls::{call_key, query_fingerprint};
@@ -575,8 +576,8 @@ mod tests {
             serde_json::from_str(&w3c_trace("AUDIT", "audit", 1_000, None, None).doc).unwrap();
         let row = serde_json::json!({"span_id": "LEDGER-call", "trace": {"id": "AUDIT"},
                                      "console": "http://127.0.0.1:7071/", "project": "audit"});
-        let remote = |owner: &str| -> ServedCalls {
-            if owner != "LEDGER" {
+        let remote = |calls: Calls| -> ServedCalls {
+            if !matches!(calls, Calls::Of("LEDGER")) {
                 return Ok(Vec::new());
             }
             Ok(vec![Served {
@@ -584,6 +585,7 @@ mod tests {
                 doc: audit.clone(),
                 project: "audit".to_owned(),
                 row: row.clone(),
+                calls: Vec::new(),
             }])
         };
 
@@ -673,7 +675,10 @@ mod tests {
             .unwrap();
         let reader = Reader::new(&path);
         // The other project's agent answers each call it is asked about.
-        let remote = |owner: &str| -> ServedCalls {
+        let remote = |calls: Calls| -> ServedCalls {
+            let Calls::Of(owner) = calls else {
+                return Ok(Vec::new());
+            };
             Ok(reader
                 .unanswered_calls(owner)?
                 .into_iter()
@@ -685,6 +690,7 @@ mod tests {
                             .unwrap(),
                         project: "api".to_owned(),
                         row: serde_json::json!({"trace": {"id": id}}),
+                        calls: Vec::new(),
                     }
                 })
                 .collect())

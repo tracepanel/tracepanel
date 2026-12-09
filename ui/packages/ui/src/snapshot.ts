@@ -1,7 +1,7 @@
 import type { components } from "./api.gen";
 import { shifted } from "./lib/scope";
 import { type DataSource, NO_CAPABILITIES, NO_COUNTS, NO_KNOWN, NO_LIVE_TASKS } from "./source";
-import type { Chain, ChainTrace, ExplainPlan, Related, Trace } from "./types";
+import type { Chain, ChainTrace, ExplainPlan, Related, RemoteCall, Trace } from "./types";
 
 /**
  * A snapshot: a trace and what is linked to it, as the agent's `GET /snapshot/{id}` returns it, plus the query plans
@@ -112,13 +112,18 @@ function linksOf(snapshot: Snapshot, id: string): Related {
   const related = (snapshot.related[id] as Related | undefined) ?? NOTHING_LINKED;
   const calls = [
     ...related.calls.slice(0, CALL_TRACES).map((call) => call.id),
-    ...(related.remote_calls ?? []).map((call) => call.trace.id),
+    ...remoteIds(related.remote_calls ?? []),
   ];
   const whole = Object.fromEntries(
     calls.flatMap((call) => (snapshot.traces[call] ? [[call, snapshot.traces[call]]] : [])),
   );
   // biome-ignore lint/style/useNamingConvention: wire format.
   return Object.keys(whole).length > 0 ? { ...related, call_traces: whole } : related;
+}
+
+/** Other projects' traces for the calls, and those their own calls reached in turn. */
+function remoteIds(calls: readonly RemoteCall[]): string[] {
+  return calls.flatMap((call) => [call.trace.id, ...remoteIds(call.remote_calls ?? [])]);
 }
 
 const NO_CHAIN: Chain = { traces: [], issues: [], capped: false };

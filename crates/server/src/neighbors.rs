@@ -7,10 +7,13 @@
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tracepanel_store_local::{Reader, Served, ServedCalls};
+use tracepanel_store_local::{
+    CHAIN_ASK_TIME, CHAIN_LEVELS, Calls, Reader, Served, ServedCalls, W3cCall,
+};
 
 /// The file in a store's directory that says where its agent takes OTLP/HTTP (`http://HOST:PORT`), while it does.
 pub const OTLP_FILE: &str = "otlp.addr";
@@ -141,7 +144,8 @@ fn answers(console: &str) -> bool {
 #[derive(Debug)]
 pub struct NoAnswer;
 
-/// The trace of `neighbour` that served the call with these W3C ids, with where its console is; none if it has none.
+/// The trace of `neighbour` that served the call with these W3C ids, with where its console is, and its own calls no
+/// trace there answered (`calls`, from an agent of 0.18 on); none if it has none.
 pub fn ask(
     neighbour: &Neighbour,
     w3c_trace: &str,
@@ -222,8 +226,9 @@ impl Asking {
     }
 
     /// For each call (W3C trace id, W3C span id, the call's span id), the trace a neighbour has for it, as the
-    /// call tree lists it (`remote_calls`): its summary, `detail` (the whole trace), `span_id`, `project`, `console`.
-    pub fn answers(&self, calls: &[(String, String, String)]) -> Vec<Value> {
+    /// call tree lists it (`remote_calls`): its summary, `detail` (the whole trace), `span_id`, `project`, `console`,
+    /// and `calls`, its own calls no trace there answered (`onward`).
+    pub fn answers(&self, calls: &[W3cCall]) -> Vec<Value> {
         if calls.is_empty() {
             return Vec::new();
         }
@@ -249,6 +254,47 @@ impl Asking {
                 })
             })
             .collect()
+    }
+
+    /// `answers`, and under each the traces its own calls reached in turn (`remote_calls`), asked of the agents again:
+    /// each call once, a trace met twice once, up to `CHAIN_LEVELS` down, for `CHAIN_ASK_TIME`. As the console's
+    /// links list them: with no `calls`.
+    pub fn answers_down(&self, calls: &[W3cCall]) -> Vec<Value> {
+        let mut asked = HashSet::new();
+        let mut seen = HashSet::new();
+        self.down(calls, 1, Instant::now(), &mut asked, &mut seen)
+    }
+
+    fn down(
+        &self,
+        calls: &[W3cCall],
+        level: usize,
+        started: Instant,
+        asked: &mut HashSet<(String, String)>,
+        seen: &mut HashSet<String>,
+    ) -> Vec<Value> {
+        let calls: Vec<W3cCall> = calls
+            .iter()
+            .filter(|(trace, span, _)| asked.insert((trace.clone(), span.clone())))
+            .cloned()
+            .collect();
+        let mut found = self.answers(&calls);
+        found.retain(|found| {
+            found["trace"]["id"]
+                .as_str()
+                .is_some_and(|id| seen.insert(id.to_owned()))
+        });
+        for found in &mut found {
+            let calls = onward(found);
+            if calls.is_empty() || level >= CHAIN_LEVELS || started.elapsed() >= CHAIN_ASK_TIME {
+                continue;
+            }
+            let under = self.down(&calls, level + 1, started, asked, seen);
+            if !under.is_empty() {
+                found["remote_calls"] = Value::Array(under);
+            }
+        }
+        found
     }
 
     /// Whether `neighbour` didn't answer a moment ago: then it isn't asked, and is said again.
@@ -280,19 +326,44 @@ impl Asking {
     }
 }
 
+/// The calls a neighbour's trace made that no trace there answered, as it listed them (`calls`), taken out of its
+/// answer.
+pub fn onward(found: &mut Value) -> Vec<W3cCall> {
+    let Some(calls) = found
+        .as_object_mut()
+        .and_then(|found| found.remove("calls"))
+    else {
+        return Vec::new();
+    };
+    calls
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|call| {
+            let text = |at: usize| call[at].as_str().map(str::to_owned);
+            Some((text(0)?, text(1)?, text(2)?))
+        })
+        .collect()
+}
+
 impl tracepanel_store_local::Neighbours for Asking {
-    fn served(&self, reader: &Reader, id: &str) -> ServedCalls {
-        let unanswered = reader.unanswered_calls(id)?;
+    fn served(&self, reader: &Reader, calls: Calls) -> ServedCalls {
+        let unanswered = match calls {
+            Calls::Of(id) => reader.unanswered_calls(id)?,
+            Calls::These(calls) => calls.to_vec(),
+        };
         Ok(self
             .answers(&unanswered)
             .into_iter()
             .filter_map(|mut found| {
+                let calls = onward(&mut found);
                 let doc = found.as_object_mut()?.remove("detail")?;
                 Some(Served {
                     via: found["span_id"].as_str()?.to_owned(),
                     doc,
                     project: found["project"].as_str().unwrap_or_default().to_owned(),
                     row: found,
+                    calls,
                 })
             })
             .collect())
