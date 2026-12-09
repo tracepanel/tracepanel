@@ -351,6 +351,51 @@ test("Follow new stays on the action a request belongs to, once the action is st
   await expect(records(page).filter({ hasText: /^req/i })).toHaveCount(0);
 });
 
+test("Follow new goes from the open request straight to the next one: never the tab's page or a placeholder while it flies", async ({
+  page,
+}) => {
+  const home = await traceId("GET /");
+  await openApp(
+    page,
+    { posts: await posts(), boom: await broken() },
+    { server: { status: 200, trace: home, queries: 1, totalMs: 12, runtime: "Go 1.26 · gin" } },
+  );
+  // The next request takes a while: in flight, it has no trace to open yet.
+  await page.route("**/app/api/boom", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    await route.fallback();
+  });
+  await page.getByRole("button", { name: "Load posts" }).click();
+  await pill(page).click();
+  await expect(records(page).first()).toHaveText(/^req\s*GET\s*\/api\/posts/i);
+  await expect(records(page).first()).toHaveAttribute("aria-current", "true");
+  // What the panel has open, each frame from here on: the open record's first row, and a placeholder while it loads.
+  const frame = await (await page.locator("iframe").elementHandle())?.contentFrame();
+  if (!frame) throw new Error("no panel");
+  await frame.evaluate(() => {
+    const shown: string[] = [];
+    (globalThis as unknown as { shown: string[] }).shown = shown;
+    const look = () => {
+      const open = document.querySelector(".tp-map-row[data-root]")?.textContent ?? "nothing open";
+      const seen = document.querySelector('.panel-wf [aria-busy="true"]') ? `loading · ${open}` : open;
+      if (shown.at(-1) !== seen) shown.push(seen);
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+
+  await page.getByRole("button", { name: "Load boom" }).click();
+
+  await expect(records(page).first()).toHaveText(/^req\s*GET\s*\/api\/error/i);
+  await expect(records(page).first()).toHaveAttribute("aria-current", "true");
+  const shown = await frame.evaluate(() => (globalThis as unknown as { shown: string[] }).shown);
+  const named = (each: string) =>
+    each.replace(/^req\s*GET\s*\/api\/posts.*/i, "posts").replace(/^req\s*GET\s*\/api\/error.*/i, "error");
+  // Its time ticks in its row ("1s ago", "2s ago"): one record shown, however often its row changed.
+  const opened = shown.map(named).filter((each, at, all) => each !== all[at - 1]);
+  expect(opened).toEqual(["posts", "error"]);
+});
+
 test("the rows name no app, from one app or more", async ({ page }) => {
   await openApp(page, { posts: await posts(), boom: await broken() });
 

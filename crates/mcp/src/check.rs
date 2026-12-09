@@ -267,6 +267,22 @@ fn percent(old: f64, new: f64) -> String {
     change(old, new).map_or(String::new(), |change| format!(", {change}"))
 }
 
+/// `baseline 9–16` for SQL within the baseline's range, with how far over its most once over it
+/// (`baseline 9–16, +19%`); `baseline 151, -99%` for a baseline of one number.
+fn sql_baseline(least: Option<f64>, most: f64, sql: f64) -> String {
+    match least {
+        Some(least) if least < most => {
+            let over = if sql > most {
+                percent(most, sql)
+            } else {
+                String::new()
+            };
+            format!("baseline {}–{}{over}", number(least), number(most))
+        }
+        _ => format!("baseline {}{}", number(most), percent(most, sql)),
+    }
+}
+
 /// `3`, `2.5`: a count, whole where it is.
 fn number(value: f64) -> String {
     if value.fract() == 0.0 {
@@ -823,10 +839,6 @@ fn evaluate(
             Some(most) => (most, 0.0),
             None => (base["sql_per_call"].as_f64().unwrap_or(0.0), 0.5),
         };
-        let range = match base["sql_min"].as_f64() {
-            Some(least) if least < base_most => format!("{}–{}", number(least), number(base_most)),
-            _ => number(base_most),
-        };
         let mut line = Line::new(
             if most as f64 > base_most + slack {
                 Status::Fail
@@ -835,10 +847,10 @@ fn evaluate(
             },
             "baseline_sql",
             format!(
-                "sql {}{} (baseline {range}{}){}",
+                "sql {}{} ({}){}",
                 if many { "at most " } else { "" },
                 number(most as f64),
-                percent(base_most, most as f64),
+                sql_baseline(base["sql_min"].as_f64(), base_most, most as f64),
                 in_worst(doc)
             ),
         );
@@ -979,7 +991,19 @@ pub fn save_baseline(dir: &Path, query: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::place;
+    use super::{place, sql_baseline};
+
+    #[test]
+    fn sql_within_a_baselines_range_says_no_percent_and_over_it_how_far_over_its_most() {
+        assert_eq!(sql_baseline(Some(9.0), 16.0, 13.0), "baseline 9–16");
+        assert_eq!(sql_baseline(Some(9.0), 16.0, 16.0), "baseline 9–16");
+        assert_eq!(sql_baseline(Some(9.0), 16.0, 4.0), "baseline 9–16");
+        assert_eq!(sql_baseline(Some(9.0), 16.0, 19.0), "baseline 9–16, +19%");
+
+        assert_eq!(sql_baseline(Some(16.0), 16.0, 13.0), "baseline 16, -19%");
+        assert_eq!(sql_baseline(None, 151.0, 2.0), "baseline 151, -99%");
+        assert_eq!(sql_baseline(None, 0.0, 2.0), "baseline 0");
+    }
 
     #[test]
     fn a_culprits_place() {

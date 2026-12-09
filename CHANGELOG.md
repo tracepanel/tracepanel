@@ -61,6 +61,9 @@
 - A second `mcp install` changes nothing: the `AGENTS.md` it wrote no longer
   reads as Codex's, which added `.codex/config.toml`.
 - MCP says when only an older agent's store is there, and that agent runs.
+- Panel: no "Older requests left the local store" note under a request that
+  started a task, and Follow new opens the next request straight from the
+  one open, not the tab's page and a placeholder first.
 
 ## 0.17.0 (2026-11-20)
 

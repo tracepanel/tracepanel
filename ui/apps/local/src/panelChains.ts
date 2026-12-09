@@ -21,9 +21,13 @@ interface TabTraces {
   traces: TraceSummary[];
   runs: Runs;
   counts?: Record<string, RowCounts> | undefined;
+  /** The ids the answer is for: a row of these it has no trace of, the store doesn't keep (any more). */
+  asked?: readonly string[] | undefined;
 }
 
 const NO_TRACES: TabTraces = { traces: [], runs: NO_RUNS };
+
+const NO_IDS: ReadonlySet<string> = new Set();
 
 /**
  * How many ids one ask names: the agent answers at most 100 traces an ask, and a URL of many more ids is too long for
@@ -53,6 +57,7 @@ async function loadTab(ids: readonly string[]): Promise<TabTraces> {
   const current = new Set(parts.map((part) => part.join(",")));
   for (const key of PARTS.keys()) if (!current.has(key)) PARTS.delete(key);
   return {
+    asked: ids,
     traces: answers.flatMap((answer) => answer.traces),
     runs: Object.assign({}, ...answers.map((answer) => answer.runs)),
     counts: answers.some((answer) => answer.counts)
@@ -88,6 +93,11 @@ export function useTabRows(
   rows: TraceRow[];
   stored: ReadonlySet<string>;
   counts: ReadonlyMap<string, RowCounts> | undefined;
+  /**
+   * The rows the last answer was asked for: only these can have left the store. Not a row before its first answer,
+   * one still in flight, nor a task run, listed from its request's answer.
+   */
+  asked: ReadonlySet<string>;
   runs: Runs;
   /** Older rows than these are in the tab's history: a scroll down shows them. */
   more: boolean;
@@ -101,11 +111,12 @@ export function useTabRows(
   // The last answer's: whether a row that just ended is still on its way, so the list asks sooner.
   const known = useRef<ReadonlySet<string>>(new Set());
   const soon = (history?.entries ?? []).some((entry) => justEnded(entry, known.current));
-  const { traces, runs, counts } = usePolling(load, soon ? ARRIVING_POLL_MS : TAB_POLL_MS) ?? NO_TRACES;
+  const { traces, runs, counts, asked } = usePolling(load, soon ? ARRIVING_POLL_MS : TAB_POLL_MS) ?? NO_TRACES;
   const stored = useMemo(() => new Set(traces.map((trace) => trace.id)), [traces]);
   known.current = stored;
   const rowCounts = useMemo(() => (counts ? new Map<string, RowCounts>(Object.entries(counts)) : undefined), [counts]);
-  return { rows: history ? arrange(history, traces) : [], stored, runs, counts: rowCounts, more };
+  const askedIds = useMemo(() => (asked ? new Set(asked) : NO_IDS), [asked]);
+  return { rows: history ? arrange(history, traces) : [], stored, runs, counts: rowCounts, asked: askedIds, more };
 }
 
 /** The tab's history with its last `roots` rows of their own and what is under them: what the list asks for. */

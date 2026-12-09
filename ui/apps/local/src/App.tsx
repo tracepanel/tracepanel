@@ -56,7 +56,7 @@ import {
   useShownKinds,
   writeFollow,
 } from "./panelList";
-import { arrivingIn, followTarget, inOrder, pageScope, runningIn, withRuns } from "./panelRows";
+import { arrivingIn, followReady, followTarget, inOrder, pageScope, runningIn, withRuns } from "./panelRows";
 import { base, source } from "./panelSource";
 import {
   DetailsSplitter,
@@ -75,7 +75,7 @@ import { ShareAction } from "./ShareDialog";
 import { ThemeToggle } from "./Sidebar";
 import { ScopeProvider } from "./scope";
 import { tabOf } from "./TracePage";
-import { TraceLoading, TraceScreen } from "./TraceScreen";
+import { preloadTrace, TraceLoading, TraceScreen } from "./TraceScreen";
 import { SwitchUser } from "./UserSwitcher";
 import { settledIn, withLoads, withoutFlying, withViewCalls } from "./viewCalls";
 
@@ -188,13 +188,15 @@ function usePanelView(route: Route, id: string | null, slice: Readonly<Record<st
 }
 
 /**
- * Follow new: opens each request that arrives. The history the panel opens with is what was already there, not a new
- * request: the request a link asked for (the pill's card) stays on screen. Only requests that arrive after it are
- * followed.
+ * Follow new: opens each request that arrives, once it can be opened (`ready`, followReady): until then the record
+ * open stays. The history the panel opens with is what was already there, not a new request: the request a link
+ * asked for (the pill's card) stays on screen. Only requests that arrive after it are followed.
  */
-function useFollowNew(follow: boolean, latest: string | undefined, loaded: boolean): void {
+function useFollowNew(follow: boolean, latest: string | undefined, ready: boolean, loaded: boolean): void {
   const followed = useRef(latest);
   const seeded = useRef(loaded);
+  // The request being loaded ahead to be opened: a newer one, or Follow new turned off, takes its place.
+  const opening = useRef<string | null>(null);
   useEffect(() => {
     if (!seeded.current) {
       if (!loaded) return;
@@ -202,9 +204,20 @@ function useFollowNew(follow: boolean, latest: string | undefined, loaded: boole
       followed.current = latest;
       return;
     }
-    if (follow && latest && latest !== followed.current) go({ name: "trace", id: latest });
+    if (!follow) opening.current = null;
+    if (!ready) return;
+    if (follow && latest && latest !== followed.current) {
+      const id = latest;
+      opening.current = id;
+      // Its trace loaded first: it takes the open one's place at once, no placeholder between them.
+      preloadTrace(source, id).then(() => {
+        if (opening.current !== id) return;
+        opening.current = null;
+        go({ name: "trace", id });
+      });
+    }
     followed.current = latest;
-  }, [follow, latest, loaded]);
+  }, [follow, latest, ready, loaded]);
 }
 
 /**
@@ -610,7 +623,7 @@ function useShownRecords({
 }) {
   const ranKinds = [...(chains.counts?.values() ?? [])].map((each) => each.span_kinds);
   const knowsKinds = ranKinds.some((each) => each !== undefined);
-  const kept = listRows.filter((row) => row.trace.id === rootId || !isGone(row, chains.counts));
+  const kept = listRows.filter((row) => row.trace.id === rootId || !isGone(row, chains));
   const records = filteredRecords(kept, filter, rootId).filter(
     (row) => !knowsKinds || showsKinds(chains.counts?.get(row.trace.id)?.span_kinds, kinds),
   );
@@ -814,7 +827,7 @@ function PanelApp({ route }: { route: Route }) {
   const history = useTabHistory();
   // The latest rows first, older ones as the list is scrolled to its end: the list asks for, and counts, only those.
   const [roots, setRoots] = useState(LIST_PAGE);
-  const { rows, stored, runs, counts, more } = useTabRows(history, roots);
+  const { rows, stored, runs, counts, asked, more } = useTabRows(history, roots);
   const listed = withRuns(rows, runs);
   // The list says what each chain adds up to: the waterfall needs no chain loaded per row for its numbers.
   const rowChains = useRowChains(counts ? NO_ROWS : listed, stored);
@@ -845,6 +858,8 @@ function PanelApp({ route }: { route: Route }) {
     apps: shown.apps,
     loading: rowChains.loading,
     counts: counts ?? rowChains.counts,
+    // Without the agent's numbers (a source that can't count), no row is said gone: a chain not loaded yet isn't.
+    asked: counts ? asked : undefined,
     settled,
     cut: rowChains.cut,
     open: chainOpen,
@@ -855,7 +870,7 @@ function PanelApp({ route }: { route: Route }) {
   const tabRows = inOrder(split, rows);
   const followRows = split ? tabRows : pageRows;
   const latestChild = followTarget(followRows);
-  useFollowNew(follow, latestChild, history !== null);
+  useFollowNew(follow, latestChild, followReady(followRows, stored, latestChild), history !== null);
   useEscapeCloses();
 
   const selectedKind = listed.find((row) => row.trace.id === selectedId)?.trace.kind;
@@ -870,7 +885,8 @@ function PanelApp({ route }: { route: Route }) {
     <PanelWaterfall
       tab={{
         rows,
-        listRows: recordsOf(inOrder(true, shown.rows))
+        // A request's task runs are in its tree, under the call that sent them: not records of their own.
+        listRows: recordsOf(inOrder(true, shown.rows).filter((row) => !row.run))
           .reverse()
           .map((row) => {
             const arriving = arrivingIn(rows, stored, row.trace.id) === true;

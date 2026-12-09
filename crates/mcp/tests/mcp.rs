@@ -2155,7 +2155,7 @@ most, issues it doesn't list. Save it again to move it.",
   ok   no new issues (0 fixed, 1 still there, vs the baseline)
   ok   time 6 ms (baseline 6 ms, +0%) · of 01M4GPC1ESW50X1ZHJJ3ZNP7P3, the newest not profiled: profiling slows a \
 request
-  ok   sql 4 (baseline 2–4, +0%)
+  ok   sql 4 (baseline 2–4)
 
 01M4GPC3BF07PDY3T2QJEPN5YZ  GET /error/ → 500 · 29 ms · 1 SQL (54 µs) · view blog.views.error
   info error: 500 · ZeroDivisionError: division by zero at blog/views.py:79 in error · the baseline has it too
@@ -3585,7 +3585,7 @@ first error: +0.2 ms error library-api app.db: no author 1
 
     let note = format!(
         "note: the agent of library-api ({console}) didn't answer: it has stopped, and its traces down the chain are \
-         left out until its app runs again
+         left out until it runs again
 note: the agent of billing ({hung_console}) didn't answer in time: its traces down the chain are left out"
     );
     assert!(first.ends_with(&format!("\n{note}")), "{first}");
@@ -3635,7 +3635,7 @@ warning 1 · info 1 · by app: library-bff 2
     assert!(
         again.ends_with(&format!(
             "\nnote: the agent of library-api ({console}) didn't answer: it has stopped, and its traces down the chain \
-             are left out until its app runs again"
+             are left out until it runs again"
         )),
         "{again}"
     );
