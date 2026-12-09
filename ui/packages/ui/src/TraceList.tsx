@@ -319,18 +319,13 @@ export function RecordMarks({
   );
 }
 
-/** A record's status, as its call's row in the tree has it: none for a view, none while its numbers are on their way. */
-function RecordStatus({
-  trace,
-  failed,
-  pending,
-}: {
-  trace: TraceSummary;
-  failed: string | undefined;
-  pending: boolean;
-}) {
+/**
+ * A record's status, as its call's row in the tree has it: none for a view, nor for a request still in flight. Its
+ * own answer's: it stays while the numbers of its calls are on their way (a call it made, answered, not stored yet).
+ */
+function RecordStatus({ trace, failed }: { trace: TraceSummary; failed: string | undefined }) {
   if (failed !== undefined) return <FailedStatus failure={failed} />;
-  return <StatusSlot status={trace.kind === "page" || pending ? null : trace.http_status} />;
+  return <StatusSlot status={trace.kind === "page" ? null : trace.http_status} />;
 }
 
 /**
@@ -351,7 +346,7 @@ export function OpenRecordMarks({
         {ago(trace.start)}
       </span>
       <Beside value={true}>
-        <RecordStatus trace={trace} failed={failed} pending={pending} />
+        <RecordStatus trace={trace} failed={failed} />
       </Beside>
       <RecordMarks trace={trace} pending={pending} />
     </>
@@ -406,10 +401,10 @@ export function RecordRow({
       >
         <span className="tp-map-name" style={indentOf(depth)}>
           <RecordLead trace={trace} page={page} ago={!(live || depth > 0)} />
-          {/* Its status the pill its call's row has in the tree, and with the tree's numbers: none while they are on
-              their way. A failure shows at once: its call may never send a trace. */}
+          {/* Its status the pill its call's row has in the tree, its own answer's: there while its calls' numbers
+              are on their way. A failure shows at once: its call may never send a trace. */}
           <Beside value={true}>
-            <RecordStatus trace={trace} failed={failed} pending={pending} />
+            <RecordStatus trace={trace} failed={failed} />
           </Beside>
           <RecordMarks trace={trace} pending={pending} className="tp-map-chips" />
         </span>

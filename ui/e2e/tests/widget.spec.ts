@@ -455,6 +455,52 @@ test("Follow new goes from the open action straight to the next one once it is s
   expect(opened).toEqual(["boom", "posts"]);
 });
 
+test("a page's record keeps its status while a call it made is on its way to the agent", async ({ page }) => {
+  const home = await traceId("GET /");
+  // A call answered at once, its trace stored a moment later, as an app sends it once its request ended.
+  const late = trace("http", "GET /app/api/late", { "service.name": "shop-node", "http.method": "GET" });
+  late["start"] = Date.now() * 1000 - 3 * 3_600_000_000;
+  const call = { status: 200, trace: String(late["id"]), queries: 0, totalMs: 4 };
+  await openApp(
+    page,
+    { posts: await posts(), late: call },
+    { server: { status: 200, trace: home, queries: 1, totalMs: 12, runtime: "Go 1.26 · gin" } },
+  );
+  await pill(page).click();
+  await expect(records(page).first()).toHaveText(/^req\s*GET\s*\/.*200/i);
+  // The page's row each frame from here on: its status, or none.
+  const frame = await (await page.locator("iframe").elementHandle())?.contentFrame();
+  if (!frame) throw new Error("no panel");
+  await frame.evaluate(() => {
+    const seen: string[] = [];
+    (globalThis as unknown as { seen: string[] }).seen = seen;
+    const look = () => {
+      // Its closed row, or its open tree's first: the one named "GET /", not a call's "GET /app/api/…".
+      const row = [...document.querySelectorAll(".tp-record, .tp-map-row[data-root]")].find((each) =>
+        /GET\s*\/(?!app\/)/.test(each.textContent ?? ""),
+      );
+      const status = row ? (row.querySelector(".tp-status")?.textContent ?? "none") : "not listed";
+      if (seen.at(-1) !== status) seen.push(status);
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+
+  await page.getByRole("button", { name: "Load late" }).click();
+  await expect(records(page).filter({ hasText: "/app/api/late" })).toHaveCount(1);
+  await page.waitForTimeout(800);
+  const response = await fetch(`${CONSOLE}api/ingest`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify([late]),
+  });
+  expect(response.status).toBe(202);
+  await expect(records(page).filter({ hasText: "/app/api/late" })).toContainText(/\d+ ms/);
+
+  const seen = await frame.evaluate(() => (globalThis as unknown as { seen: string[] }).seen);
+  expect(seen.filter((each) => each !== "not listed")).toEqual([expect.stringContaining("200")]);
+});
+
 test("the rows name no app, from one app or more", async ({ page }) => {
   await openApp(page, { posts: await posts(), boom: await broken() });
 
