@@ -677,10 +677,7 @@ fn store_ready(server: &Server) -> Result<(), Refusal> {
     if server.store.exists() {
         return Ok(());
     }
-    Err(Refusal(format!(
-        "No traces yet: {} has no store. Run the app with Tracepanel and make a request.",
-        server.dir.display()
-    )))
+    Err(Refusal(check::no_store(&server.dir)))
 }
 
 fn lines(header: String, rows: Vec<String>, empty: &str) -> String {

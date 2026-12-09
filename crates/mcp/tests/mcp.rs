@@ -805,6 +805,54 @@ async fn without_a_store_it_says_how_to_get_one() {
     assert!(!dir.exists(), "reading never creates the store");
 }
 
+/// The store of an older format only (an agent before this one wrote it): said, and the older agent that still runs
+/// on it, with its version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_agents_store_is_said() {
+    let dir = std::env::temp_dir().join(format!("tracepanel-mcp-{}-older", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ours: u32 = tracepanel_store_local::version().parse().unwrap();
+    let file = format!("traces.v{}.sqlite3", ours - 1);
+    std::fs::write(dir.join(&file), "").unwrap();
+    std::fs::write(dir.join(format!("traces.v{}.sqlite3", ours - 3)), "").unwrap();
+    let server = Server::new(dir.clone(), false);
+
+    let (stopped, _) = tool(&server, "find_traces", json!({})).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let console = format!("http://{}/", listener.local_addr().unwrap());
+    let older = axum::Router::new().route(
+        "/api/app",
+        axum::routing::get(|| async { axum::Json(json!({"agent": "0.17.0", "settings": null})) }),
+    );
+    tokio::spawn(axum::serve(listener, older).into_future());
+    std::fs::write(dir.join("console.addr"), format!("{console}\n")).unwrap();
+
+    let (running, _) = tool(&server, "find_traces", json!({})).await;
+    let (checked, _) = tool(&server, "check", json!({})).await;
+
+    let ours = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        stopped,
+        format!(
+            "No traces yet in this version's store: {} has only {file}, an older Tracepanel agent's. Run the app \
+             with this version ({ours}) and make a request.",
+            dir.display()
+        )
+    );
+    let said = format!(
+        "No traces in this version's store: an older Tracepanel agent (0.17.0) runs on {}, writing {file}, which \
+         this one ({ours}) doesn't read. Stop it (or the app that started it) and start the app with this version, \
+         or give that app a store of its own.",
+        dir.display()
+    );
+    assert_eq!(running, said);
+    assert!(checked.contains(&said), "{checked}");
+    assert!(!tracepanel_store_local::path_in(&dir).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The lines an answer ends with, from its last blank line on: its console link.
 fn ending(text: &str) -> &str {
     text.rsplit_once("\n\n").map_or(text, |(_, end)| end)
