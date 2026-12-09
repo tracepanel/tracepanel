@@ -47,7 +47,7 @@ const INSTRUCTIONS: &str = "Tracepanel records what the app does on each request
     code: make the request with an `X-Tracepanel-Profile: 1` header (`memory` for its memory too), wait_for_trace, \
     get_profile (the trace's profile, then those of the services its calls reached), fix, profile it again, \
     compare_traces. request makes a GET to the app on this machine and returns the trace it left (profile: cpu or \
-    memory profiles it); request_write sends POST, PUT, PATCH or DELETE, after the user agrees. check gives a \
+    memory profiles it); request_write sends POST, PUT, PATCH, DELETE or OPTIONS, after the user agrees. check gives a \
     verdict, PASS or FAIL with a line per rule: the project's budgets ([budgets] in tracepanel.toml), the baseline \
     baseline_save keeps (save it before a change), else no errors and no new issues since the endpoint's previous \
     trace; check after each fix. Once a change is verified, call report with the traces before and after and show \
