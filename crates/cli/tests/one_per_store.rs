@@ -16,10 +16,12 @@ fn store(name: &str) -> PathBuf {
     dir
 }
 
+/// An agent of the store in `dir`, registered in a registry of the test's own: never the user's.
 fn start(dir: &Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_tracepanel-agent"))
         .args(["--serve", "127.0.0.1:0", "--otlp", "off", "--dir"])
         .arg(dir)
+        .env("TRACEPANEL_CACHE_DIR", dir.join("cache"))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
