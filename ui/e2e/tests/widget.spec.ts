@@ -15,6 +15,7 @@ import {
   traceId,
 } from "../app.ts";
 import { expect, test } from "../fixtures.ts";
+import { trace } from "../seed.ts";
 
 async function posts(): Promise<Call> {
   return { status: 200, trace: await traceId("GET /api/posts"), queries: 14, totalMs: 5, issues: 1 };
@@ -394,6 +395,64 @@ test("Follow new goes from the open request straight to the next one: never the 
   // Its time ticks in its row ("1s ago", "2s ago"): one record shown, however often its row changed.
   const opened = shown.map(named).filter((each, at, all) => each !== all[at - 1]);
   expect(opened).toEqual(["posts", "error"]);
+});
+
+/** The recording's ids in the test of actions Follow new opens: its clicks (the second and third) stored by it. */
+const FOLLOWED_IDS = "01M4FWN";
+
+/** The recording's `nth` trace as the browser's SDK sends it once the action ended: a click named `label`. */
+async function storeClick(nth: number, label: string): Promise<void> {
+  const doc = trace("page", `/app/ › click "${label}"`, { "service.name": "shop-web" });
+  doc["id"] = `${FOLLOWED_IDS}${String(nth).padStart(19, "0")}`;
+  // Hours ago: no other test's list opens on it.
+  doc["start"] = Date.now() * 1000 - 3 * 3_600_000_000;
+  const response = await fetch(`${CONSOLE}api/ingest`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify([doc]),
+  });
+  expect(response.status).toBe(202);
+}
+
+test("Follow new goes from the open action straight to the next one once it is stored: never a placeholder while it runs", async ({
+  page,
+}) => {
+  await storeClick(2, "boom");
+  await openApp(page, { posts: await posts(), boom: await broken() }, { recording: true, ids: FOLLOWED_IDS });
+  await pill(page).click();
+  await page.getByRole("button", { name: "Do boom" }).click();
+  await expect(records(page).first()).toHaveText(/^click\s*"boom"/i);
+  await expect(records(page).first()).toHaveAttribute("aria-current", "true");
+  await expect(records(page).first()).toHaveAttribute("data-root", "");
+  // What the panel has open, each frame from here on: the open record's first row, and a placeholder while it loads.
+  const frame = await (await page.locator("iframe").elementHandle())?.contentFrame();
+  if (!frame) throw new Error("no panel");
+  await frame.evaluate(() => {
+    const shown: string[] = [];
+    (globalThis as unknown as { shown: string[] }).shown = shown;
+    const look = () => {
+      const open = document.querySelector(".tp-map-row[data-root]")?.textContent ?? "nothing open";
+      const seen = document.querySelector('.panel-wf [aria-busy="true"]') ? `loading · ${open}` : open;
+      if (shown.at(-1) !== seen) shown.push(seen);
+      requestAnimationFrame(look);
+    };
+    look();
+  });
+
+  await page.getByRole("button", { name: "Do posts" }).click();
+  // Listed at once; its trace a while later, as the browser sends it once it ended.
+  await expect(records(page).filter({ hasText: /^click\s*"posts"/i })).toHaveCount(1);
+  await page.waitForTimeout(1200);
+  await storeClick(3, "posts");
+
+  await expect(records(page).first()).toHaveText(/^click\s*"posts"/i);
+  await expect(records(page).first()).toHaveAttribute("aria-current", "true");
+  await expect(records(page).first()).toHaveAttribute("data-root", "");
+  const shown = await frame.evaluate(() => (globalThis as unknown as { shown: string[] }).shown);
+  const named = (each: string) => each.replace(/^click\s*"boom".*/i, "boom").replace(/^click\s*"posts".*/i, "posts");
+  // Its time ticks in its row: one record shown, however often its row changed.
+  const opened = shown.map(named).filter((each, at, all) => each !== all[at - 1]);
+  expect(opened).toEqual(["boom", "posts"]);
 });
 
 test("the rows name no app, from one app or more", async ({ page }) => {

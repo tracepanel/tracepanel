@@ -291,8 +291,8 @@ function unlisted(runs: readonly TraceSummary[] = [], listed: Set<string>): Trac
 
 /**
  * What Follow new opens for the newest row: the row itself, or, for a request a view or an action in the browser
- * made, that view or action, stored yet or not (on its way, it says so until it is). Its call tree has all of its
- * requests, so the selection stays on it as they come and as it ends: never the request, then the view again.
+ * made, that view or action (an action once it is stored, followReady). Its call tree has all of its requests, so the
+ * selection stays on it as they come and as it ends: never the request, then the view again.
  */
 export function followTarget(rows: readonly TraceRow[]): string | undefined {
   const latest = rows.at(-1);
@@ -301,14 +301,18 @@ export function followTarget(rows: readonly TraceRow[]): string | undefined {
 }
 
 /**
- * Whether Follow new opens `id` yet: a view or an action at once (running, then on its way, it says so); a request
- * once the agent stored it. One still in flight has no trace id to open, and one just answered no trace to show yet:
- * the record open stays on screen until the new one can take its place, never the tab's page in between, nor a
- * placeholder.
+ * Whether Follow new opens `id` yet: a view at once (running, then on its way, it says so); a request or an action
+ * once the agent stored it (the browser sends an action as it ends). One still in flight has no trace id to open, and
+ * one just answered or still running no trace to show yet: the record open stays on screen until the new one can
+ * take its place, never the tab's page in between, nor a placeholder. An action the agent never got (its app sends
+ * no recording) opens once it is no longer on its way, as it is.
  */
 export function followReady(rows: readonly TraceRow[], stored: ReadonlySet<string>, id: string | undefined): boolean {
   if (!id || inFlight(id)) return false;
-  return stored.has(id) || rows.find((row) => row.trace.id === id)?.trace.kind === "page";
+  if (stored.has(id)) return true;
+  const trace = rows.find((row) => row.trace.id === id)?.trace;
+  if (trace?.kind !== "page") return false;
+  return !trace.name.includes(" › ") || arrivingIn(rows, stored, id) === false;
 }
 
 /** The view or action heading the newest rows; else the request itself. */
