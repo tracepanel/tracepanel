@@ -1191,7 +1191,7 @@ hottest paths (outermost first):
   50 ms  25%  sales (reports/views.py:24) → waiting · sleep
   28 ms  14%  sales (reports/views.py:24)
   2 ms  1%  sales (reports/views.py:24) → GC
-  1 ms  1%  sales (reports/views.py:24) → build_cards (reports/cards.py:40) → GC"
+  1 ms  <1%  sales (reports/views.py:24) → build_cards (reports/cards.py:40) → GC"
                 .to_owned(),
             false
         )
@@ -1998,10 +1998,10 @@ async fn check_against_the_budgets_and_the_baseline() {
         saved,
         format!(
             "baseline saved to {}: 1 endpoint from 1 trace
-GET / · 1 call · p50 28 ms · 151 SQL per call · 3 issues
+GET / · 1 call · p50 28 ms · 151 SQL · 3 issues
 
-check compares with it: slower than 2× its p50 (and by 50 ms), more SQL per call, issues it doesn't list. Save \
-it again to move it.",
+check compares with it: slower than 2× its p50 (and by 50 ms, profiled requests left out), more SQL than its \
+most, issues it doesn't list. Save it again to move it.",
             dir.join("baseline.json").display()
         )
     );
@@ -2061,13 +2061,115 @@ async fn a_baseline_takes_each_endpoints_latest_traces() {
         format!(
             "baseline saved to {}: 1 endpoint from 10 traces (each endpoint's latest 10: older ones may be of code \
 that has changed since)
-GET / · the latest 10 of 11 calls · p50 6 ms · 2 SQL per call · 0 issues
+GET / · the latest 10 of 11 calls · p50 6 ms · 2 SQL · 0 issues
 
-check compares with it: slower than 2× its p50 (and by 50 ms), more SQL per call, issues it doesn't list. Save \
-it again to move it.",
+check compares with it: slower than 2× its p50 (and by 50 ms, profiled requests left out), more SQL than its \
+most, issues it doesn't list. Save it again to move it.",
             dir.join("baseline.json").display()
         )
     );
+}
+
+/// Saved, then checked with nothing changed: it passes. An error the baseline has is no new issue, an endpoint whose
+/// SQL varies is held to the most it made, and a profiled request (slower for it) isn't held to the time: the newest
+/// one that wasn't is.
+#[tokio::test]
+async fn a_baseline_checked_right_after_passes() {
+    // GET / four times, its SQL 2, 2, 3, then 4 in a profiled request 50 times as slow.
+    let request = |id: &str, after_s: i64, sql: usize, profiled: bool| {
+        let mut doc = fixed_root(id);
+        let shift = after_s * 1_000_000;
+        doc["start"] = json!(doc["start"].as_i64().unwrap() + shift);
+        let spans = doc["spans"].as_array_mut().unwrap();
+        for span in spans.iter_mut() {
+            span["start"] = json!(span["start"].as_i64().unwrap() + shift);
+        }
+        let query = spans
+            .iter()
+            .find(|span| span["kind"] == "sql")
+            .unwrap()
+            .clone();
+        for more in 2..sql {
+            let mut extra = query.clone();
+            extra["id"] = json!(format!("{id}-sql{more}"));
+            spans.push(extra);
+        }
+        for log in doc["logs"].as_array_mut().unwrap() {
+            log["time"] = json!(log["time"].as_i64().unwrap() + shift);
+        }
+        if profiled {
+            doc["duration"] = json!(doc["duration"].as_i64().unwrap() * 50);
+            doc["spans"][0]["duration"] = doc["duration"].clone();
+            doc["profile"] = quick_profile();
+        }
+        doc
+    };
+    let profiled = "01M4GPC1ESW50X1ZHJJ3ZNP7P4";
+    let docs = [
+        example("python-django-error.json"),
+        request("01M4GPC1ESW50X1ZHJJ3ZNP7P1", 1, 2, false),
+        request("01M4GPC1ESW50X1ZHJJ3ZNP7P2", 2, 2, false),
+        request("01M4GPC1ESW50X1ZHJJ3ZNP7P3", 3, 3, false),
+        request(profiled, 4, 4, true),
+    ];
+    let dir = project("baseline-right-after", &[], &docs);
+    let server = Server::new(dir.clone(), false);
+
+    let (saved, _) = tool(&server, "baseline_save", json!({})).await;
+    let checked = tool_result(&server, "check", json!({})).await;
+    let baseline: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("baseline.json")).unwrap()).unwrap();
+
+    assert_eq!(
+        saved,
+        format!(
+            "baseline saved to {}: 2 endpoints from 5 traces
+GET / · 4 calls · p50 6 ms · 2–4 SQL · 1 issue
+GET /error/ · 1 call · p50 29 ms · 1 SQL · 1 issue
+
+check compares with it: slower than 2× its p50 (and by 50 ms, profiled requests left out), more SQL than its \
+most, issues it doesn't list. Save it again to move it.",
+            dir.join("baseline.json").display()
+        )
+    );
+    assert_eq!(
+        baseline["endpoints"]["GET /error/"]["issues"],
+        json!([{"fingerprint": baseline["endpoints"]["GET /error/"]["issues"][0]["fingerprint"], "kind": "error",
+                "title": "ZeroDivisionError: division by zero", "culprit": "blog/views.py:79 in error"}])
+    );
+    assert_eq!(
+        (
+            &baseline["endpoints"]["GET /"]["sql_min"],
+            &baseline["endpoints"]["GET /"]["sql_max"]
+        ),
+        (&json!(2), &json!(4))
+    );
+
+    assert_eq!(
+        checked["content"][0]["text"],
+        format!(
+            "PASS  2 endpoints
+
+{profiled}  GET / → 200 · 302 ms · 4 SQL (0.4 ms · 1 ms added up) · view blog.views.post_list_fixed
+  ok   no errors
+  ok   no new issues (0 fixed, 1 still there, vs the baseline)
+  ok   time 6 ms (baseline 6 ms, +0%) · of 01M4GPC1ESW50X1ZHJJ3ZNP7P3, the newest not profiled: profiling slows a \
+request
+  ok   sql 4 (baseline 2–4, +0%)
+
+01M4GPC3BF07PDY3T2QJEPN5YZ  GET /error/ → 500 · 29 ms · 1 SQL (54 µs) · view blog.views.error
+  info error: 500 · ZeroDivisionError: division by zero at blog/views.py:79 in error · the baseline has it too
+  ok   no new issues (0 fixed, 1 still there, vs the baseline)
+  ok   time 29 ms (baseline 29 ms, +0%)
+  ok   sql 1 (baseline 1, +0%)
+
+rules: no errors, no new issues; no budgets ([budgets] in tracepanel.toml); baseline {}
+
+{NOT_RUNNING}",
+            dir.join("baseline.json").display()
+        )
+    );
+    assert_eq!(checked["structuredContent"]["verdict"], "PASS");
 }
 
 #[tokio::test]
@@ -3328,8 +3430,8 @@ fn register(registry: &Path, name: &str, dir: &Path, console: &str, token: &str)
 
 /// Per-repo mode: the BFF's project and the API's each have a store and an agent. The MCP server in the BFF's
 /// project follows the chain into the API's store as the console does: asked through the registry, with the token, no
-/// agent of its own needed; a neighbour gone is dropped and said stopped, one that doesn't answer is said and slows
-/// one answer only.
+/// agent of its own needed; a neighbour gone is marked stopped in the registry and said where its store served the
+/// chain's calls (by this MCP server and the next), one that doesn't answer is said and slows one answer only.
 // Two threads: the snapshots below ask the neighbour, served on this runtime, from the test's own thread.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chain_goes_on_into_another_projects_store_through_its_agent() {
@@ -3440,9 +3542,10 @@ first error: +0.2 ms error library-api app.db: no author 1
     assert!(kept.to_string().contains("secret-author"));
     assert_eq!(shared["traces"][&api1]["id"], api1.as_str());
 
-    // A neighbour gone (its port closed, its entry left) is dropped and said stopped, and so is one whose process is
-    // gone though its port answers (another program has it by now: here the API's agent); one that takes the
-    // connection and says nothing is said, and left out of the next answer without waiting again.
+    // A neighbour gone (its port closed, its entry left) is marked stopped, and so is one whose process is gone though
+    // its port answers (another program has it by now: here the API's agent); the one whose store served the calls
+    // (the API's) is said, the other not. One that takes the connection and says nothing is said, and left out of the
+    // next answer without waiting again.
     let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let gone_console = format!("http://{}/", gone.local_addr().unwrap());
     drop(gone);
@@ -3467,9 +3570,7 @@ first error: +0.2 ms error library-api app.db: no author 1
     exited.wait().unwrap();
     std::fs::write(
         registry.join("reused.json"),
-        json!({"pid": exited.id(), "dir": base.join("payments").join(".tracepanel"), "console": console,
-               "token": token})
-        .to_string(),
+        json!({"pid": exited.id(), "dir": api, "console": console, "token": token}).to_string(),
     )
     .unwrap();
     let neighbours = std::sync::Arc::new(tracepanel_server::neighbors::Asking::except_store(&bff));
@@ -3483,8 +3584,8 @@ first error: +0.2 ms error library-api app.db: no author 1
     let second_took = asked.elapsed();
 
     let note = format!(
-        "note: the agent of orders ({gone_console}), payments ({console}) didn't answer: it has stopped, and its \
-         traces down the chain are left out until its app runs again
+        "note: the agent of library-api ({console}) didn't answer: it has stopped, and its traces down the chain are \
+         left out until its app runs again
 note: the agent of billing ({hung_console}) didn't answer in time: its traces down the chain are left out"
     );
     assert!(first.ends_with(&format!("\n{note}")), "{first}");
@@ -3509,10 +3610,52 @@ warning 1 · info 1 · by app: library-bff 2
         second_took < std::time::Duration::from_millis(300),
         "{second_took:?}"
     );
-    assert!(!registry.join("gone.json").exists());
-    assert!(!registry.join("reused.json").exists());
-    assert!(registry.join("hung.json").exists());
+    let stopped_at = |name: &str| {
+        let entry: Value =
+            serde_json::from_str(&std::fs::read_to_string(registry.join(name)).unwrap()).unwrap();
+        entry["stopped_at"].is_u64()
+    };
+    assert_eq!(
+        (
+            stopped_at("gone.json"),
+            stopped_at("reused.json"),
+            stopped_at("hung.json")
+        ),
+        (true, true, false)
+    );
+
+    // The next MCP server finds the API's agent stopped in the registry, and says so again.
     drop(hung);
+    std::fs::remove_file(registry.join("hung.json")).unwrap();
+    let next = Server::new(bff.clone(), false).with_neighbours(std::sync::Arc::new(
+        tracepanel_server::neighbors::Asking::except_store(&bff),
+    ));
+    let (again, _) = tool(&next, "get_trace", json!({"id": id})).await;
+
+    assert!(
+        again.ends_with(&format!(
+            "\nnote: the agent of library-api ({console}) didn't answer: it has stopped, and its traces down the chain \
+             are left out until its app runs again"
+        )),
+        "{again}"
+    );
+    assert!(!again.contains("not traced"), "{again}");
+
+    // The API's agent registered again: its stopped entry goes, the chain is whole, and the agent gone that served
+    // none of it says nothing.
+    register(&registry, "api", &api, &console, &token);
+    let whole = Server::new(bff.clone(), false).with_neighbours(std::sync::Arc::new(
+        tracepanel_server::neighbors::Asking::except_store(&bff),
+    ));
+    let (resolved, _) = tool(&whole, "get_trace", json!({"id": id})).await;
+
+    assert!(
+        resolved.contains("chain: 2 traces down its calls (library-api)"),
+        "{resolved}"
+    );
+    assert!(!resolved.contains("note:"), "{resolved}");
+    assert!(!registry.join("reused.json").exists());
+    assert!(stopped_at("gone.json"));
     let _ = std::fs::remove_dir_all(&base);
 }
 

@@ -14,14 +14,14 @@ use tracepanel_store_local::{ReadError, Reader, search};
 pub const BASELINE: &str = "baseline.json";
 /// Traces a check or a baseline reads, at most.
 const TRACES: i64 = 500;
-/// Traces a baseline reads the issues of, per endpoint.
-const ISSUE_TRACES: usize = 20;
 /// Traces a baseline takes per endpoint, the latest: older ones may be of code that has changed since.
 const BASELINE_TRACES: usize = 10;
 /// Slower than the baseline's p50 by this factor, and by `SLOWER_US` at least, is worse: one request's time varies
 /// (the first after a restart is often twice as slow), a regression worth a FAIL doesn't hide in that.
 const SLOWER: f64 = 2.0;
 const SLOWER_US: f64 = 50_000.0;
+/// Traces before a profiled one looked through for the newest of its endpoint not profiled, at most.
+const UNPROFILED_TRACES: i64 = 20;
 
 /// What to check, and against what.
 #[derive(Debug, Default, PartialEq)]
@@ -224,6 +224,11 @@ fn failed(doc: &Value) -> bool {
             .is_some_and(|status| status >= 500)
 }
 
+/// Whether the request was profiled: profiling slows it, so its time is no measure of the code's.
+fn profiled(doc: &Value) -> bool {
+    doc.get("profile").is_some_and(Value::is_object)
+}
+
 /// `(fingerprint, kind, title, culprit)` of each issue a trace has.
 fn issues(doc: &Value) -> Vec<(String, String, String, String)> {
     doc["issues"]
@@ -326,6 +331,8 @@ impl Line {
 struct Group {
     label: String,
     docs: Vec<Value>,
+    /// The newest of its traces not profiled, when each of `docs` was: what its time is held to in their place.
+    unprofiled: Option<Value>,
 }
 
 /// A path as a person reads it: from the current directory when under it.
@@ -376,6 +383,7 @@ pub fn check(dir: &Path, request: &Request) -> Result<Report, String> {
                     groups.push(Group {
                         label,
                         docs: Vec::new(),
+                        unprofiled: None,
                     });
                     groups.len() - 1
                 }
@@ -387,7 +395,26 @@ pub fn check(dir: &Path, request: &Request) -> Result<Report, String> {
         groups.push(Group {
             label: doc_label(&doc),
             docs: vec![doc],
+            unprofiled: None,
         });
+    }
+    // A profiled request is slower for it: its endpoint's time is the newest one's that wasn't profiled.
+    for group in groups
+        .iter_mut()
+        .filter(|group| group.docs.iter().all(profiled))
+    {
+        let newest = int(&group.docs[0], "start");
+        let rows = reader
+            .search_traces(&same_query(&group.docs[0]), UNPROFILED_TRACES, Some(newest))
+            .map_err(read_error)?
+            .items;
+        for row in &rows {
+            let doc = document(&reader, text(row, "id"))?;
+            if !profiled(&doc) {
+                group.unprofiled = Some(doc);
+                break;
+            }
+        }
     }
 
     let budgets = match &request.rules {
@@ -571,8 +598,18 @@ fn evaluate(
             let cause = issues(doc)
                 .into_iter()
                 .find(|(_, kind, _, _)| kind == "error");
+            // An error the baseline has too is the code as it was: said, not failed.
+            let known = cause.as_ref().is_some_and(|(fingerprint, ..)| {
+                base.is_some_and(|base| {
+                    base["issues"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|issue| text(issue, "fingerprint") == fingerprint)
+                })
+            });
             let mut line = Line::new(
-                Status::Fail,
+                if known { Status::Info } else { Status::Fail },
                 "no_errors",
                 match &cause {
                     Some((_, _, title, culprit)) if !culprit.is_empty() => {
@@ -586,6 +623,9 @@ fn evaluate(
             line.place = cause.and_then(|(_, _, _, culprit)| place(&culprit));
             if many {
                 line.text.push_str(&format!(" · trace {}", text(doc, "id")));
+            }
+            if known {
+                line.text.push_str(" · the baseline has it too");
             }
             lines.push(line);
         }
@@ -685,8 +725,40 @@ fn evaluate(
         line.trace = Some(text(doc, "id").to_owned());
         lines.push(line);
     }
-    if let Some((max, source)) = &rules.time_max_ms {
-        let (time, doc) = worst(|doc| int(doc, "duration"));
+    // The time rules hold the traces not profiled (profiling slows a request), or the newest of the endpoint's that
+    // wasn't in their place; said so.
+    let timed: Vec<&Value> = match &group.unprofiled {
+        Some(doc) => vec![doc],
+        None => docs.iter().filter(|doc| !profiled(doc)).collect(),
+    };
+    let profiled_out: Vec<&str> = docs
+        .iter()
+        .filter(|doc| profiled(doc))
+        .map(|doc| text(doc, "id"))
+        .collect();
+    let left_out = match (&group.unprofiled, profiled_out.as_slice()) {
+        (_, []) => String::new(),
+        (Some(doc), _) => format!(
+            " · of {}, the newest not profiled: profiling slows a request",
+            text(doc, "id")
+        ),
+        (None, [one]) if timed.is_empty() => {
+            format!(" · {one} profiled, none of its endpoint's without: profiling slows a request")
+        }
+        (None, out) => format!(
+            " · {} left out: profiling slows a request",
+            compact::count(out.len() as i64, "profiled trace", "profiled traces")
+        ),
+    };
+    if let Some((max, source)) = &rules.time_max_ms
+        && !timed.is_empty()
+    {
+        let doc = timed
+            .iter()
+            .copied()
+            .max_by_key(|doc| int(doc, "duration"))
+            .unwrap_or(timed[0]);
+        let time = int(doc, "duration");
         let (status, sign) = if time as f64 > max * 1000.0 {
             (Status::Fail, ">")
         } else {
@@ -696,60 +768,85 @@ fn evaluate(
             status,
             "time_max_ms",
             format!(
-                "time {} {sign} {} ({source}){}",
+                "time {} {sign} {} ({source}){}{left_out}",
                 split::duration(time as f64),
                 split::duration(max * 1000.0),
-                in_worst(doc)
+                if timed.len() > 1 {
+                    format!(" · worst of {}: {}", timed.len(), text(doc, "id"))
+                } else {
+                    String::new()
+                }
             ),
         );
         line.trace = Some(text(doc, "id").to_owned());
         lines.push(line);
     }
 
-    let mut durations: Vec<i64> = docs.iter().map(|doc| int(doc, "duration")).collect();
+    let mut durations: Vec<i64> = timed.iter().map(|doc| int(doc, "duration")).collect();
     durations.sort_unstable();
-    let p50 = durations[durations.len() / 2] as f64;
+    let p50 = durations
+        .get(durations.len() / 2)
+        .or(durations.last())
+        .map(|&p50| p50 as f64);
     let sql = docs.iter().map(sql_count).sum::<i64>() as f64 / docs.len() as f64;
-    let (time_what, sql_what) = if many {
-        ("time p50", "sql per call")
-    } else {
-        ("time", "sql")
-    };
+    let time_what = if timed.len() > 1 { "time p50" } else { "time" };
     if let Some(base) = base {
-        let base_p50 = base["p50_us"].as_f64().unwrap_or(0.0);
-        let base_sql = base["sql_per_call"].as_f64().unwrap_or(0.0);
-        let slower = p50 > base_p50 * SLOWER && p50 - base_p50 >= SLOWER_US;
-        let mut line = Line::new(
-            if slower { Status::Fail } else { Status::Ok },
-            "baseline_time",
-            format!(
-                "{time_what} {} (baseline {}{})",
-                split::duration(p50),
-                split::duration(base_p50),
-                percent(base_p50, p50)
-            ),
-        );
-        if slower && !many {
-            line.text
-                .push_str(" · one request: make it again to rule out a cold start");
+        if let Some(p50) = p50 {
+            let base_p50 = base["p50_us"].as_f64().unwrap_or(0.0);
+            let slower = p50 > base_p50 * SLOWER && p50 - base_p50 >= SLOWER_US;
+            let mut line = Line::new(
+                if slower { Status::Fail } else { Status::Ok },
+                "baseline_time",
+                format!(
+                    "{time_what} {} (baseline {}{}){left_out}",
+                    split::duration(p50),
+                    split::duration(base_p50),
+                    percent(base_p50, p50)
+                ),
+            );
+            if slower && timed.len() == 1 {
+                line.text
+                    .push_str(" · one request: make it again to rule out a cold start");
+            }
+            lines.push(line);
+        } else {
+            lines.push(Line::new(
+                Status::Info,
+                "baseline_time",
+                format!("time not checked{left_out}"),
+            ));
         }
-        lines.push(line);
-        lines.push(Line::new(
-            if sql > base_sql + 0.5 {
+        // Of the most the baseline's traces made: a request whose SQL varies (a cache, a page) is held to its range.
+        let (most, doc) = worst(sql_count);
+        // A baseline from before it kept the most: its mean, and half a query over it.
+        let (base_most, slack) = match base["sql_max"].as_f64() {
+            Some(most) => (most, 0.0),
+            None => (base["sql_per_call"].as_f64().unwrap_or(0.0), 0.5),
+        };
+        let range = match base["sql_min"].as_f64() {
+            Some(least) if least < base_most => format!("{}–{}", number(least), number(base_most)),
+            _ => number(base_most),
+        };
+        let mut line = Line::new(
+            if most as f64 > base_most + slack {
                 Status::Fail
             } else {
                 Status::Ok
             },
             "baseline_sql",
             format!(
-                "{sql_what} {} (baseline {}{})",
-                number(sql),
-                number(base_sql),
-                percent(base_sql, sql)
+                "sql {}{} (baseline {range}{}){}",
+                if many { "at most " } else { "" },
+                number(most as f64),
+                percent(base_most, most as f64),
+                in_worst(doc)
             ),
-        ));
+        );
+        line.trace = Some(text(doc, "id").to_owned());
+        lines.push(line);
     } else if let Some(previous) = previous {
         let (old_time, old_sql) = (int(previous, "duration") as f64, sql_count(previous) as f64);
+        let p50 = p50.unwrap_or_else(|| int(&docs[0], "duration") as f64);
         let mut line = Line::new(
             Status::Info,
             "previous",
@@ -769,8 +866,8 @@ fn evaluate(
     lines
 }
 
-/// Keeps each endpoint's p50 time, SQL per call and issues, from the traces `query` finds, in the baseline (others'
-/// stay as they were): what `check` compares with.
+/// Keeps each endpoint's p50 time, its fewest and most SQL and its issues, from the traces `query` finds, in the
+/// baseline (others' stay as they were): what `check` compares with.
 pub fn save_baseline(dir: &Path, query: &str) -> Result<String, String> {
     let store = tracepanel_store_local::path_in(dir);
     if !store.exists() {
@@ -807,20 +904,31 @@ pub fn save_baseline(dir: &Path, query: &str) -> Result<String, String> {
     let now = search::now_us();
     let mut lines = Vec::new();
     for (label, rows, all) in &groups {
-        let mut durations: Vec<i64> = rows.iter().map(|row| int(row, "duration")).collect();
+        // Read as check reads them: their documents, whose issues an error is one of too.
+        let docs = rows
+            .iter()
+            .map(|row| document(&reader, text(row, "id")))
+            .collect::<Result<Vec<Value>, String>>()?;
+        // A profiled request's time is slower for it: the others' make the p50, where there are any.
+        let timed: Vec<&Value> = docs.iter().filter(|doc| !profiled(doc)).collect();
+        let timed = if timed.is_empty() {
+            docs.iter().collect()
+        } else {
+            timed
+        };
+        let mut durations: Vec<i64> = timed.iter().map(|doc| int(doc, "duration")).collect();
         durations.sort_unstable();
         let p50 = durations[durations.len() / 2];
-        let sql =
-            rows.iter().map(|row| int(row, "queries")).sum::<i64>() as f64 / rows.len() as f64;
+        let counts: Vec<i64> = docs.iter().map(sql_count).collect();
+        let sql = counts.iter().sum::<i64>() as f64 / counts.len() as f64;
         let sql = (sql * 10.0).round() / 10.0;
+        let (least, most) = (
+            counts.iter().copied().min().unwrap_or(0),
+            counts.iter().copied().max().unwrap_or(0),
+        );
         let mut seen: Vec<Value> = Vec::new();
-        for row in rows
-            .iter()
-            .filter(|row| int(row, "issues") > 0)
-            .take(ISSUE_TRACES)
-        {
-            for (fingerprint, kind, title, culprit) in issues(&document(&reader, text(row, "id"))?)
-            {
+        for doc in &docs {
+            for (fingerprint, kind, title, culprit) in issues(doc) {
                 if !seen.iter().any(|issue| issue["fingerprint"] == fingerprint) {
                     seen.push(json!({"fingerprint": fingerprint, "kind": kind, "title": title, "culprit": culprit}));
                 }
@@ -831,15 +939,20 @@ pub fn save_baseline(dir: &Path, query: &str) -> Result<String, String> {
         } else {
             compact::count(rows.len() as i64, "call", "calls")
         };
+        let sql_said = if least < most {
+            format!("{least}–{most}")
+        } else {
+            most.to_string()
+        };
         lines.push(format!(
-            "{label} · {calls} · p50 {} · {} SQL per call · {}",
+            "{label} · {calls} · p50 {} · {sql_said} SQL · {}",
             split::duration(p50 as f64),
-            number(sql),
             compact::count(seen.len() as i64, "issue", "issues"),
         ));
         endpoints.insert(
             label.clone(),
-            json!({"calls": rows.len(), "p50_us": p50, "sql_per_call": sql, "issues": seen, "saved": now}),
+            json!({"calls": rows.len(), "p50_us": p50, "sql_per_call": sql, "sql_min": least, "sql_max": most,
+                   "issues": seen, "saved": now}),
         );
     }
     let saved = json!({"version": 1, "endpoints": endpoints});
@@ -855,7 +968,8 @@ pub fn save_baseline(dir: &Path, query: &str) -> Result<String, String> {
     };
     Ok(format!(
         "baseline saved to {}: {} from {}{latest}\n{}\n\ncheck compares with it: slower than {SLOWER}× its p50 (and \
-         by 50 ms), more SQL per call, issues it doesn't list. Save it again to move it.",
+         by 50 ms, profiled requests left out), more SQL than its most, issues it doesn't list. Save it again to move \
+         it.",
         shown(&path),
         compact::count(groups.len() as i64, "endpoint", "endpoints"),
         compact::count(used as i64, "trace", "traces"),

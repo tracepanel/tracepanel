@@ -564,6 +564,48 @@ impl<'a> Profile<'a> {
         self.stacks.iter().map(|stack| stack.us).sum()
     }
 
+    /// What each stack of `view` (the project's code's, or every frame's, in the order of the stacks they are of) is
+    /// of the trace's time, in percent, as the time strip says it: each share's percent (the strip's, largest
+    /// remainder) over that share's stacks by their time, so what they add up to reads as the share does. A share's
+    /// times are rounded at its own step and the trace's at its, so a percent of the trace's said time would not
+    /// (a 3 ms trace's 1.0 ms of SQL is 29% of its 3.4 ms, not 33%). Unreadable by the split: of all its stacks' time.
+    fn weights(&self, view: &[Stack]) -> Vec<f64> {
+        if !self.readable {
+            let total = self.total();
+            return view
+                .iter()
+                .map(|stack| {
+                    if total > 0.0 {
+                        stack.us * 100.0 / total
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+        }
+        let exact: Vec<f64> = self.split.shares.iter().map(|share| share.exact).collect();
+        let sum: f64 = exact.iter().sum();
+        let exact: Vec<f64> = exact
+            .iter()
+            .map(|us| if sum > 0.0 { us * 100.0 / sum } else { 0.0 })
+            .collect();
+        let said = shares::apportion(&exact, 1.0, exact.iter().sum::<f64>().round() as i64);
+        let sources = self.named.as_ref().unwrap_or(&self.stacks);
+        sources
+            .iter()
+            .zip(view)
+            .map(|(source, stack)| {
+                let label = share_of_stack(&self.frames, source);
+                self.split
+                    .shares
+                    .iter()
+                    .zip(&said)
+                    .find(|(share, _)| share.label == label && share.us > 0.0)
+                    .map_or(0.0, |(share, percent)| stack.us * percent / share.us)
+            })
+            .collect()
+    }
+
     fn waits(&self, stack: &Stack) -> bool {
         stack
             .frames
@@ -736,6 +778,19 @@ fn share(part: f64, whole: f64) -> String {
         0.0 => "<1%".into(),
         100.0 => ">99%".into(),
         rounded => format!("{rounded:.0}%"),
+    }
+}
+
+/// A percent of the trace's time (`weights`) as the console writes one: `32%`; time that reads as none `<1%`, and
+/// short of all `>99%`.
+fn percent(said: f64, time: f64) -> String {
+    if time <= 0.0 {
+        return "0%".into();
+    }
+    match said.round() {
+        0.0 => "<1%".into(),
+        100.0 if said < 100.0 - 1e-6 => ">99%".into(),
+        whole => format!("{:.0}%", whole.min(100.0)),
     }
 }
 
@@ -1056,13 +1111,6 @@ fn gc_line(raw: &Value) -> Option<String> {
 
 fn cpu(profile: &Profile, top: usize, merged: bool) -> String {
     let split = &profile.split;
-    // Readable by the split, its stacks are the trace's time as the strip splits it: every number is the split's,
-    // what the console says (split.rs). Else (samples not timed) of what it sampled.
-    let total = if profile.readable {
-        split.total
-    } else {
-        profile.total()
-    };
     let what = if merged { "the traces'" } else { "the trace's" };
     // An estimate, as the console's head says it: "≈ 103 ms".
     let about = if profile.estimated { "≈ " } else { "" };
@@ -1139,27 +1187,51 @@ fn cpu(profile: &Profile, top: usize, merged: bool) -> String {
             .frame(index)
             .filter(|frame| frame.share != Some(shares::label(shares::NOT_PROFILED)))
     };
-    let view: Vec<Stack> = view
+    let weights = profile.weights(&view);
+    let (view, weighed): (Vec<Stack>, Vec<Stack>) = view
         .into_iter()
-        .filter(|stack| {
+        .zip(weights)
+        .filter(|(stack, _)| {
             stack
                 .frames
                 .last()
                 .is_some_and(|&leaf| function(leaf).is_some())
         })
-        .collect();
+        .map(|(stack, percent)| {
+            let weighed = Stack {
+                us: percent,
+                ..stack.clone()
+            };
+            (stack, weighed)
+        })
+        .unzip();
     let rows = functions(&view);
+    // Each function's percents of the trace, as its stacks' are: its own ones adding up as the strip's shares do.
+    let percents: HashMap<usize, (f64, f64)> = functions(&weighed)
+        .into_iter()
+        .map(|(index, own, all)| (index, (own, all)))
+        .collect();
+    let own_percents: Vec<f64> = rows
+        .iter()
+        .map(|(index, ..)| percents.get(index).map_or(0.0, |percent| percent.0))
+        .collect();
+    let own_said = shares::apportion(
+        &own_percents,
+        1.0,
+        own_percents.iter().sum::<f64>().round() as i64,
+    );
     let mut by_self = vec![format!("\nfunctions by self time ({seen_as}):")];
     by_self.extend(
         rows.iter()
-            .filter(|(_, own, _)| *own > 0.0)
+            .zip(own_said)
+            .filter(|((_, own, _), _)| *own > 0.0)
             .take(top)
-            .filter_map(|&(index, own, all)| {
+            .filter_map(|(&(index, own, all), said)| {
                 let frame = function(index)?;
                 Some(format!(
                     "  {}  {}  {} · total {}",
                     duration(own),
-                    share(own, total),
+                    percent(said, own),
                     frame.named(),
                     duration(all)
                 ))
@@ -1177,17 +1249,38 @@ fn cpu(profile: &Profile, top: usize, merged: bool) -> String {
     out.push("\nfunctions by total time:".into());
     out.extend(by_total.iter().take(top).filter_map(|&(index, own, all)| {
         let frame = function(index)?;
+        let said = percents.get(&index).map_or(0.0, |percent| percent.1);
         Some(format!(
             "  {}  {}  {} · self {}",
             duration(all),
-            share(all, total),
+            percent(said, all),
             frame.named(),
             duration(own)
         ))
     }));
 
     out.push("\nhottest paths (outermost first):".into());
+    // The paths' percents, adding up as the strip's shares do too.
+    let weighed_paths = paths(&weighed);
+    let path_said = shares::apportion(
+        &weighed_paths
+            .iter()
+            .map(|(_, said)| *said)
+            .collect::<Vec<_>>(),
+        1.0,
+        weighed_paths
+            .iter()
+            .map(|(_, said)| said)
+            .sum::<f64>()
+            .round() as i64,
+    );
+    let path_percents: HashMap<Vec<usize>, f64> = weighed_paths
+        .into_iter()
+        .map(|(frames, _)| frames)
+        .zip(path_said)
+        .collect();
     for (frames, time) in paths(&view).into_iter().take(PATHS) {
+        let said = path_percents.get(&frames).copied().unwrap_or(0.0);
         let steps: Vec<String> = frames
             .iter()
             .filter_map(|&index| profile.frame(index))
@@ -1201,7 +1294,7 @@ fn cpu(profile: &Profile, top: usize, merged: bool) -> String {
         out.push(format!(
             "  {}  {}  {path}",
             duration(time),
-            share(time, total)
+            percent(said, time)
         ));
     }
     out.join("\n")
@@ -1661,6 +1754,79 @@ allocation sites at the peak (1 of 1, 2.0 MB in all, largest first; ×: allocati
         );
     }
 
+    /// A short Go request from macOS, its CPU profile estimated and spread at ingest: each share's time is said at its
+    /// own step and the trace's at its (3 ms of 3.45), so the functions' percents are the strip's, not of the 3 ms:
+    /// its query reads as the strip's Database (28%, not 30%), and their own times add up to no more than all of it.
+    #[test]
+    fn an_estimated_go_profiles_functions_add_up_as_the_strip() {
+        let span = |id: &str, parent: Option<&str>, kind: &str, start: i64, duration: i64| {
+            json!({"id": id, "parent_id": parent, "kind": kind, "name": format!("{kind} {id}"), "start": start,
+                   "duration": duration, "status": "ok", "attrs": {"db.system": "sqlite"}})
+        };
+        let doc = json!({"id": "E", "kind": "http", "name": "GET /products", "start": 0, "duration": 3_450,
+        "status": "ok", "attrs": {"telemetry.sdk.language": "go"}, "logs": [], "errors": [], "links": [],
+        "issues": [], "spans": [
+            span("r", None, "http", 0, 3_450),
+            span("v", Some("r"), "view", 300, 3_000),
+            span("q1", Some("v"), "sql", 700, 600),
+            span("q2", Some("v"), "sql", 2_000, 350),
+        ],
+        "profile": {
+            "interval_us": 1000, "samples": 2, "dropped": 0, "estimated_from": 4,
+            "frames": [
+                {"function": "(*App).listProducts", "module": "shop", "file": "catalog.go", "line": 113, "in_app": true},
+                {"function": "(*App).card", "module": "shop", "file": "catalog.go", "line": 177, "in_app": true},
+            ],
+            "stacks": [{"frames": [0], "count": 1}, {"frames": [0, 1], "count": 1}],
+        }});
+        let batch = tracepanel_protocol::Batch {
+            frame: serde_json::to_vec(&[doc]).unwrap(),
+            max_traces: Some(1),
+            thresholds: tracepanel_protocol::Thresholds::default(),
+        };
+        let mut received = batch.decode().unwrap();
+        tracepanel_analysis::apply(&mut received[0], &batch.thresholds);
+        let doc: Value = serde_json::from_str(&received[0].doc).unwrap();
+
+        let read = profile(&doc, Kind::Cpu, 10).unwrap();
+        let lines: Vec<&str> = read.lines().collect();
+        let own: Vec<&str> = lines
+            .iter()
+            .skip_while(|line| !line.starts_with("functions by self time"))
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .copied()
+            .collect();
+        let added: i64 = own
+            .iter()
+            .map(|line| {
+                let percent = line.split_whitespace().nth(2).unwrap();
+                percent
+                    .trim_matches(['<', '>', '%'])
+                    .parse::<i64>()
+                    .unwrap()
+            })
+            .sum();
+
+        assert_eq!(
+            lines[..2],
+            [
+                "CPU profile: ≈ 3 ms profiled of the trace's 3 ms · CPU time estimated from 4 samples (macOS hands the profiler's samples out unevenly, so each is weighed), spread evenly over your code's time, the rest of it waiting off the CPU (not sampled)",
+                "time by share (as the time strip says it): Your code 1 ms (36%) · Database 0.9 ms (28%) · Waiting 1 ms (36%)",
+            ]
+        );
+        assert_eq!(
+            own,
+            [
+                "  1 ms  36%  (*App).listProducts (yours) — catalog.go:113 · total 1 ms",
+                "  1 ms  36%  waiting · off CPU · total 1 ms",
+                "  0.9 ms  28%  SQL sqlite (Database) · total 0.9 ms",
+            ]
+        );
+
+        assert!(added <= 100, "{read}");
+    }
+
     /// A profile of only the trace's last 5 ms (`schema/waits.json`): the trace's time by share as the strip says it,
     /// the call's 28 ms from its span, the code's time before the first sample not profiled, percents that add up to
     /// 100%; what the profile covers all of it but that, its one sample said so.
@@ -1848,11 +2014,11 @@ allocation sites at the peak (1 of 1, 2.0 MB in all, largest first; ×: allocati
         assert_eq!(
             rows(&cpu),
             [
-                "  82 ms  41%  waiting · off CPU · total 82 ms",
+                "  82 ms  42%  waiting · off CPU · total 82 ms",
                 "  47 ms  24%  editDistance (yours) — similar.go:40 · total 50 ms",
                 "  40 ms  20%  SQL postgresql (Database) · total 40 ms",
                 "  20 ms  10%  HTTP GET prices.internal (External calls) · total 20 ms",
-                "  9 ms  5%  (*App).listProducts (yours) — catalog.go:10 · total 60 ms",
+                "  9 ms  4%  (*App).listProducts (yours) — catalog.go:10 · total 60 ms",
             ]
         );
         // A row says the same percent of the same time in each list: of the time the profile is of.
@@ -1863,11 +2029,11 @@ allocation sites at the peak (1 of 1, 2.0 MB in all, largest first; ×: allocati
         };
         assert_eq!(
             row("functions by total time"),
-            Some("  82 ms  41%  waiting · off CPU · self 82 ms".to_owned())
+            Some("  82 ms  42%  waiting · off CPU · self 82 ms".to_owned())
         );
         assert_eq!(
             row("hottest paths"),
-            Some("  82 ms  41%  waiting · off CPU".to_owned())
+            Some("  82 ms  42%  waiting · off CPU".to_owned())
         );
     }
 

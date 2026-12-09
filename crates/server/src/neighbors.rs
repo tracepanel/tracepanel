@@ -4,13 +4,18 @@
 //! call of its own, by the W3C ids the call carried. The MCP server asks them the same way (`Asking`), with or without
 //! an agent of its own project running. A neighbour answers that only with its token: no page in a
 //! browser and no other user of the machine can read the registry, so none can ask.
+//!
+//! An agent that stops (Ctrl-C, SIGTERM, `--idle-exit`) leaves its entry marked stopped (`stopped_at`), and one found
+//! gone (killed: its process or its console no longer there) is marked so by whoever finds it: for `STOPPED_FOR`, or
+//! until its project's agent registers again, an answer whose calls its store served says it stopped, rather than
+//! that they went untraced.
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracepanel_store_local::{
     CHAIN_ASK_TIME, CHAIN_LEVELS, Calls, Reader, Served, ServedCalls, Unanswered, W3cCall,
 };
@@ -25,19 +30,46 @@ const ASK_TIMEOUT: Duration = Duration::from_millis(400);
 /// answer, not each.
 const SILENT_FOR: Duration = Duration::from_secs(10);
 
-/// How long a neighbour found stopped is said with the answers that would have asked it: its app may be restarted
-/// in a moment, or be stopped for good.
+/// How long a neighbour that stopped stays in the registry, said with the answers whose calls its store served: its
+/// app may be restarted in a moment, or be stopped for good.
 const STOPPED_FOR: Duration = Duration::from_secs(600);
 
-/// This agent's entry in the registry, removed when it goes.
+/// This agent's entry in the registry, marked stopped when it goes.
 pub struct Registration {
     path: PathBuf,
+    entry: Value,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _ = mark_stopped(&self.path, &self.entry);
     }
+}
+
+/// Seconds since the epoch, as `stopped_at` says them.
+fn now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// Writes a registry entry whole, for no reader to see half of it; only its user reads it.
+fn write_entry(path: &Path, entry: &Value) -> std::io::Result<()> {
+    let partial = path.with_extension("part");
+    std::fs::write(&partial, entry.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&partial, path)
+}
+
+/// The entry at `path` marked stopped now: kept for `STOPPED_FOR`, its store asked which calls it served.
+fn mark_stopped(path: &Path, entry: &Value) -> std::io::Result<()> {
+    let mut stopped = entry.clone();
+    stopped["stopped_at"] = Value::from(now_s());
+    write_entry(path, &stopped)
 }
 
 /// A neighbour: its store, its console, and the token it answers with.
@@ -78,65 +110,104 @@ pub fn token() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Says where this agent is: its store `dir`, its `console`, and the `token` it answers neighbours with.
+/// Says where this agent is: its store `dir`, its `console`, and the `token` it answers neighbours with. The entry an
+/// agent of its project left marked stopped goes: it is back.
 pub fn register(dir: &Path, console: &str, token: &str) -> std::io::Result<Registration> {
     let registry = registry().ok_or_else(|| std::io::Error::other("no cache directory"))?;
     std::fs::create_dir_all(&registry)?;
+    let store = canonical(dir);
+    for (path, entry) in entries(&registry) {
+        if entry.stopped_at.is_some() && canonical(Path::new(&entry.neighbour.dir)) == store {
+            let _ = std::fs::remove_file(path);
+        }
+    }
     let path = registry.join(format!("{}.json", std::process::id()));
     let entry = json!({"pid": std::process::id(), "dir": dir, "console": console, "token": token});
-    let partial = path.with_extension("part");
-    std::fs::write(&partial, entry.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&partial, &path)?;
-    Ok(Registration { path })
+    write_entry(&path, &entry)?;
+    Ok(Registration { path, entry })
 }
 
-/// The other agents registered; one that has gone (killed, its entry left) is dropped.
+/// A registry entry: the neighbour, its process's id, when it stopped (seconds since the epoch), as written.
+struct Entry {
+    neighbour: Neighbour,
+    pid: Option<u32>,
+    stopped_at: Option<u64>,
+    value: Value,
+}
+
+/// The registry's entries, with their files.
+fn entries(registry: &Path) -> Vec<(PathBuf, Entry)> {
+    let Ok(listed) = std::fs::read_dir(registry) else {
+        return Vec::new();
+    };
+    listed
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .filter_map(|path| {
+            let entry = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| entry_of(&text))?;
+            Some((path, entry))
+        })
+        .collect()
+}
+
+/// The other agents registered and running.
 pub fn neighbours(own_console: &str) -> Vec<Neighbour> {
     registered(&|neighbour| neighbour.console == own_console).0
 }
 
-/// The agents registered but those `own` says are this one, and those that have gone: their process no longer runs
-/// (another program may hold their port by now), or their console doesn't take a connection. Those gone are dropped
-/// from the registry.
+/// The agents registered but those `own` says are this one: those running, and those that stopped. One found gone
+/// (its process no longer runs, another program may hold its port by now; or its console doesn't take a connection)
+/// is marked stopped in the registry, as one that stopped says itself. One stopped longer than `STOPPED_FOR` ago, or
+/// whose project's agent runs again, leaves the registry.
 fn registered(own: &dyn Fn(&Neighbour) -> bool) -> (Vec<Neighbour>, Vec<Neighbour>) {
     let (mut live, mut gone) = (Vec::new(), Vec::new());
     let Some(registry) = registry() else {
         return (live, gone);
     };
-    let Ok(entries) = std::fs::read_dir(&registry) else {
-        return (live, gone);
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
+    let now = now_s();
+    let (mut stopped, mut back) = (Vec::new(), HashSet::new());
+    for (path, entry) in entries(&registry) {
+        if let Some(at) = entry.stopped_at {
+            if now.saturating_sub(at) > STOPPED_FOR.as_secs() {
+                let _ = std::fs::remove_file(&path);
+            } else {
+                stopped.push((path, entry.neighbour));
+            }
             continue;
         }
-        let Some((neighbour, pid)) = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| entry_of(&text))
-        else {
-            continue;
-        };
-        if own(&neighbour) {
+        if own(&entry.neighbour) {
+            back.insert(canonical(Path::new(&entry.neighbour.dir)));
             continue;
         }
-        if pid.is_some_and(|pid| !running(pid)) || !answers(&neighbour.console) {
-            let _ = std::fs::remove_file(&path);
+        if entry.pid.is_some_and(|pid| !running(pid)) || !answers(&entry.neighbour.console) {
+            let _ = mark_stopped(&path, &entry.value);
+            stopped.push((path, entry.neighbour));
+            continue;
+        }
+        live.push(entry.neighbour);
+    }
+    back.extend(
+        live.iter()
+            .map(|neighbour| canonical(Path::new(&neighbour.dir))),
+    );
+    for (path, neighbour) in stopped {
+        if back.contains(&canonical(Path::new(&neighbour.dir))) {
+            let _ = std::fs::remove_file(path);
+        } else if !own(&neighbour) {
             gone.push(neighbour);
-            continue;
         }
-        live.push(neighbour);
     }
     (live, gone)
 }
 
-/// A registry entry: the neighbour, and its process's id.
-fn entry_of(text: &str) -> Option<(Neighbour, Option<u32>)> {
+/// A registry entry as written.
+fn entry_of(text: &str) -> Option<Entry> {
     let value: Value = serde_json::from_str(text).ok()?;
     let neighbour = Neighbour {
         dir: value["dir"].as_str()?.to_owned(),
@@ -146,7 +217,13 @@ fn entry_of(text: &str) -> Option<(Neighbour, Option<u32>)> {
     let pid = value["pid"]
         .as_u64()
         .and_then(|pid| u32::try_from(pid).ok());
-    Some((neighbour, pid))
+    let stopped_at = value["stopped_at"].as_u64();
+    Some(Entry {
+        neighbour,
+        pid,
+        stopped_at,
+        value,
+    })
 }
 
 /// Whether a process runs with this id: one of another user's runs too. Where that can't be told, it is taken to.
@@ -219,20 +296,21 @@ enum Own {
 }
 
 /// A neighbour that didn't answer: its project, its console, when it last didn't and when it was last left out for
-/// it; `stopped`: it has gone (dropped from the registry), else it didn't answer in time.
+/// it; `stopped`: it has stopped, and `calls` (the call's span id, when) are those its store served, else it didn't
+/// answer in time.
 struct Silent {
     project: String,
     console: String,
-    store: PathBuf,
     failed: Instant,
     skipped: Option<Instant>,
     stopped: bool,
+    calls: Vec<(Instant, String)>,
 }
 
 /// Asks the other agents on this machine for the traces that served calls no trace here answered: the one way the
 /// console and the MCP server follow a chain of calls into another project. A neighbour that doesn't answer in time
-/// is left out for a while (`SILENT_FOR`), and said (`silent_since`); one that has stopped is said for longer
-/// (`STOPPED_FOR`), with each answer that would have asked it, until it is back.
+/// is left out for a while (`SILENT_FOR`), and said (`silent_since`); one that has stopped is said with each answer
+/// whose calls its store served (while the registry keeps it, `STOPPED_FOR`), and not with others.
 pub struct Asking {
     own: Own,
     silent: Mutex<HashMap<String, Silent>>,
@@ -271,28 +349,38 @@ impl Asking {
             return Vec::new();
         }
         let (neighbours, gone) = registered(&|neighbour| self.is_own(neighbour));
-        self.stopped(&neighbours, &gone);
-        calls
-            .iter()
-            .filter_map(|(w3c_trace, w3c_span, span)| {
-                neighbours.iter().find_map(|neighbour| {
-                    if self.left_out(neighbour) {
-                        return None;
+        let mut found = Vec::new();
+        for (w3c_trace, w3c_span, span) in calls {
+            let served = neighbours.iter().find_map(|neighbour| {
+                if self.left_out(neighbour) {
+                    return None;
+                }
+                match ask(neighbour, w3c_trace, w3c_span) {
+                    Ok(found) => {
+                        let mut found = found?;
+                        found["span_id"] = Value::from(span.clone());
+                        Some(found)
                     }
-                    match ask(neighbour, w3c_trace, w3c_span) {
-                        Ok(found) => {
-                            let mut found = found?;
-                            found["span_id"] = Value::from(span.clone());
-                            Some(found)
-                        }
-                        Err(NoAnswer) => {
-                            self.failed(neighbour);
-                            None
-                        }
+                    Err(NoAnswer) => {
+                        self.failed(neighbour);
+                        None
                     }
-                })
-            })
-            .collect()
+                }
+            });
+            match served {
+                Some(served) => found.push(served),
+                // A call no running agent answered may be one an agent that stopped served: its store says.
+                None => {
+                    if let Some(neighbour) = gone
+                        .iter()
+                        .find(|neighbour| stopped_served(neighbour, w3c_trace, w3c_span))
+                    {
+                        self.stopped(neighbour, span);
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// `answers`, and under each the traces its own calls reached in turn (`remote_calls`), asked of the agents again:
@@ -342,7 +430,7 @@ impl Asking {
             return false;
         };
         match silent.get_mut(&neighbour.console) {
-            Some(entry) if entry.failed.elapsed() < SILENT_FOR => {
+            Some(entry) if !entry.stopped && entry.failed.elapsed() < SILENT_FOR => {
                 entry.skipped = Some(Instant::now());
                 true
             }
@@ -357,46 +445,50 @@ impl Asking {
                 Silent {
                     project: project(&neighbour.dir),
                     console: neighbour.console.clone(),
-                    store: canonical(Path::new(&neighbour.dir)),
                     failed: Instant::now(),
                     skipped: None,
                     stopped: false,
+                    calls: Vec::new(),
                 },
             );
         }
     }
 
-    /// The neighbours found gone as the agents are asked, and those found so before (`STOPPED_FOR`), said with this
-    /// answer; one registered again for its store (`live`) is back.
-    fn stopped(&self, live: &[Neighbour], gone: &[Neighbour]) {
+    /// `neighbour` has stopped, and its store served the call `span`: said with this answer.
+    fn stopped(&self, neighbour: &Neighbour, span: &str) {
         let Ok(mut silent) = self.silent.lock() else {
             return;
         };
         let now = Instant::now();
-        let back: HashSet<PathBuf> = live
-            .iter()
-            .map(|neighbour| canonical(Path::new(&neighbour.dir)))
-            .collect();
-        silent.retain(|_, entry| {
-            !entry.stopped || (entry.failed.elapsed() < STOPPED_FOR && !back.contains(&entry.store))
-        });
-        for entry in silent.values_mut().filter(|entry| entry.stopped) {
-            entry.skipped = Some(now);
+        let entry = silent
+            .entry(neighbour.console.clone())
+            .or_insert_with(|| Silent {
+                project: project(&neighbour.dir),
+                console: neighbour.console.clone(),
+                failed: now,
+                skipped: None,
+                stopped: true,
+                calls: Vec::new(),
+            });
+        if !entry.stopped {
+            entry.stopped = true;
+            entry.calls.clear();
         }
-        for neighbour in gone {
-            silent.insert(
-                neighbour.console.clone(),
-                Silent {
-                    project: project(&neighbour.dir),
-                    console: neighbour.console.clone(),
-                    store: canonical(Path::new(&neighbour.dir)),
-                    failed: now,
-                    skipped: None,
-                    stopped: true,
-                },
-            );
-        }
+        entry.failed = now;
+        // Those of answers said already go: a session asks a long while.
+        entry.calls.retain(|(at, _)| at.elapsed() < SILENT_FOR);
+        entry.calls.push((now, span.to_owned()));
     }
+}
+
+/// Whether the store of `neighbour`, an agent that stopped, has the trace that served the call with these W3C ids.
+fn stopped_served(neighbour: &Neighbour, w3c_trace: &str, w3c_span: &str) -> bool {
+    let store = tracepanel_store_local::path_in(Path::new(&neighbour.dir));
+    // Not one opened here when there is none: opening makes the file.
+    store.exists()
+        && Reader::new(&store)
+            .served(w3c_trace, w3c_span)
+            .is_ok_and(|served| served.is_some())
 }
 
 /// The calls a neighbour's trace made that no trace there answered, as it listed them (`calls`), taken out of its
@@ -449,10 +541,19 @@ impl tracepanel_store_local::Neighbours for Asking {
         let mut said: Vec<Unanswered> = silent
             .values()
             .filter(|entry| entry.failed >= since || entry.skipped.is_some_and(|at| at >= since))
-            .map(|entry| Unanswered {
-                project: entry.project.clone(),
-                console: entry.console.clone(),
-                stopped: entry.stopped,
+            .filter_map(|entry| {
+                let calls: Vec<String> = entry
+                    .calls
+                    .iter()
+                    .filter(|(at, _)| *at >= since)
+                    .map(|(_, span)| span.clone())
+                    .collect();
+                (!entry.stopped || !calls.is_empty()).then(|| Unanswered {
+                    project: entry.project.clone(),
+                    console: entry.console.clone(),
+                    stopped: entry.stopped,
+                    calls,
+                })
             })
             .collect();
         said.sort();

@@ -281,10 +281,11 @@ FAIL  GET /api/products: 3 of 4 rules broken
 ```
 
 It holds each endpoint to no errors and no new issues since its previous
-trace. `baseline_save` keeps each endpoint's time, SQL per call and issues,
-from its latest 10 traces, in `.tracepanel/`, and `check` then fails what got
-worse. Budgets go in `tracepanel.toml` in the project's root, committed with
-the code:
+trace. `baseline_save` keeps each endpoint's time, the most SQL and the
+issues of its latest 10 traces, in `.tracepanel/`, and `check` then fails what
+got worse. A profiled request's time isn't held to it: profiling slows it.
+Budgets go in `tracepanel.toml` in the project's root, committed with the
+code:
 
 ```toml
 [budgets."GET /api/*"]

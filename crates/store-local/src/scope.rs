@@ -151,6 +151,8 @@ pub struct Unanswered {
     pub console: String,
     /// It has stopped (its process is gone, its console closed), rather than not answering in time.
     pub stopped: bool,
+    /// Stopped, the calls (their span ids) whose traces its store has: they aren't untraced.
+    pub calls: Vec<String>,
 }
 
 /// What `Remote` answers: a failed read of the store fails the chain, it doesn't look like no calls.
