@@ -1,5 +1,5 @@
 //! `tracepanel-agent mcp install` and `mcp uninstall`: the MCP server set up in a project for the coding agents it
-//! uses, in each one's project config (`.mcp.json` for Claude Code, `.cursor/mcp.json`, `.vscode/mcp.json`,
+//! uses, in each one's project config (`.mcp.json` for Claude Code and VS Code, `.cursor/mcp.json`,
 //! `.codex/config.toml`), and a short block of instructions in `AGENTS.md` (and `CLAUDE.md`, when there is one: Claude
 //! Code reads `AGENTS.md` only without it). Other servers, keys, comments and the text around the block stay as they
 //! were; a second run changes nothing; a `tracepanel` server that runs something else stays unless `--force`.
@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 const NAME: &str = "tracepanel";
 const START: &str = "<!-- tracepanel:start -->";
 const END: &str = "<!-- tracepanel:end -->";
+/// VS Code's config before its Copilot read the project's `.mcp.json`: the Local harness's, which goes in February
+/// 2027. An install for VS Code takes the server it wrote there out, so the two don't both run it.
+const VSCODE_LEGACY: &str = ".vscode/mcp.json";
 
 /// The instructions for the coding agent, between the markers.
 const INSTRUCTIONS: &str = "## Tracepanel
@@ -74,18 +77,9 @@ impl Client {
     /// Its project config, from the project's directory.
     fn file(self) -> &'static str {
         match self {
-            Client::Claude => ".mcp.json",
+            Client::Claude | Client::Vscode => ".mcp.json",
             Client::Cursor => ".cursor/mcp.json",
-            Client::Vscode => ".vscode/mcp.json",
             Client::Codex => ".codex/config.toml",
-        }
-    }
-
-    /// The JSON config's object of servers.
-    fn servers_key(self) -> &'static str {
-        match self {
-            Client::Vscode => "servers",
-            _ => "mcpServers",
         }
     }
 
@@ -753,8 +747,7 @@ fn written(client: Client, entry: &Entry) -> String {
                 Client::Codex => format!("[mcp_servers.{NAME}] url = {url}"),
                 Client::Cursor => format!("\"mcpServers\": {{ \"{NAME}\": {{\"url\": {url}}} }}"),
                 _ => format!(
-                    "\"{}\": {{ \"{NAME}\": {{\"type\": \"http\", \"url\": {url}}} }}",
-                    client.servers_key()
+                    "\"mcpServers\": {{ \"{NAME}\": {{\"type\": \"http\", \"url\": {url}}} }}"
                 ),
             };
         }
@@ -764,8 +757,7 @@ fn written(client: Client, entry: &Entry) -> String {
     match client {
         Client::Codex => format!("[mcp_servers.{NAME}] command = {command}, args = {args}"),
         _ => format!(
-            "\"{}\": {{ \"{NAME}\": {{\"type\": \"stdio\", \"command\": {command}, \"args\": {args}}} }}",
-            client.servers_key()
+            "\"mcpServers\": {{ \"{NAME}\": {{\"type\": \"stdio\", \"command\": {command}, \"args\": {args}}} }}"
         ),
     }
 }
@@ -886,15 +878,24 @@ fn install(
         }
     };
     let mut ok = true;
-    for client in &clients {
-        let server = &server.for_client(*client);
+    for (index, client) in clients.iter().enumerate() {
         let file = client.file();
+        // A file two clients share (`.mcp.json`) is set up once, for both.
+        if clients[..index].iter().any(|before| before.file() == file) {
+            continue;
+        }
+        let server = &server.for_client(*client);
         let path = root.join(file);
         let outcome = read(&path).and_then(|text| match client {
             Client::Codex => toml_install(text.as_deref(), server, options.force),
-            _ => json_install(text.as_deref(), client.servers_key(), server, options.force),
+            _ => json_install(text.as_deref(), "mcpServers", server, options.force),
         });
-        let name = client.name();
+        let names: Vec<&str> = clients
+            .iter()
+            .filter(|other| other.file() == file)
+            .map(|other| other.name())
+            .collect();
+        let name = names.join(" and ");
         match outcome {
             Ok(Outcome::Added(text)) | Ok(Outcome::Replaced(text))
                 if write(&path, &text).is_err() =>
@@ -928,6 +929,9 @@ fn install(
                 ok = false;
             }
         }
+    }
+    if clients.contains(&Client::Vscode) {
+        ok &= vscode_legacy(root, server, options.force, out);
     }
     if options.instructions {
         for file in instruction_files(root, &clients, out) {
@@ -964,6 +968,12 @@ fn install(
             "Claude Code asks to approve the servers in .mcp.json the first time it starts here."
         );
     }
+    if clients.contains(&Client::Vscode) {
+        let _ = writeln!(
+            out,
+            "VS Code's Copilot reads .mcp.json in a trusted workspace."
+        );
+    }
     if clients.contains(&Client::Codex) {
         let _ = writeln!(
             out,
@@ -973,13 +983,66 @@ fn install(
     ok
 }
 
+/// The `tracepanel` server an older install wrote into `.vscode/mcp.json` taken out, now that VS Code reads it from
+/// `.mcp.json`: when it runs what the install wrote, or with `--force`. One that runs something else stays, said so.
+fn vscode_legacy(root: &Path, server: &Entry, force: bool, out: &mut impl Write) -> bool {
+    let path = root.join(VSCODE_LEGACY);
+    let text = match read(&path) {
+        Ok(Some(text)) => text,
+        Ok(None) => return true,
+        Err(error) => {
+            let _ = writeln!(out, "{VSCODE_LEGACY}: left as is: {error}");
+            return false;
+        }
+    };
+    let existing = jsonc::parse(&text).ok().and_then(|root| {
+        let servers = root.get("servers")?;
+        Some(servers.value.get(NAME)?.value.to_value())
+    });
+    let Some(existing) = existing else {
+        return true;
+    };
+    if !force && !runs(&existing).is_some_and(|runs| runs.same(server)) {
+        let _ = writeln!(
+            out,
+            "{VSCODE_LEGACY}: left as is: {}; VS Code runs the one in .mcp.json too, --force removes it",
+            differs(&existing, server)
+        );
+        return false;
+    }
+    let done = match json_uninstall(&text, "servers") {
+        Ok(Removal::Removed(text)) => write(&path, &text),
+        Ok(Removal::Emptied) => delete(root, VSCODE_LEGACY),
+        Ok(Removal::Absent) => return true,
+        Err(error) => Err(error),
+    };
+    match done {
+        Ok(()) => {
+            let _ = writeln!(
+                out,
+                "{VSCODE_LEGACY}: removed \"{NAME}\", which VS Code now reads from .mcp.json"
+            );
+            true
+        }
+        Err(error) => {
+            let _ = writeln!(out, "{VSCODE_LEGACY}: couldn't write it: {error}");
+            false
+        }
+    }
+}
+
 fn uninstall(options: &Options, root: &Path, out: &mut impl Write) -> bool {
     let clients = options.clients.clone().unwrap_or(ALL.to_vec());
     // The client whose config each file is; none for the instructions.
-    let mut files: Vec<(&str, Option<Client>)> = clients
-        .iter()
-        .map(|client| (client.file(), Some(*client)))
-        .collect();
+    let mut files: Vec<(&str, Option<Client>)> = Vec::new();
+    for client in &clients {
+        if !files.iter().any(|(file, _)| *file == client.file()) {
+            files.push((client.file(), Some(*client)));
+        }
+    }
+    if clients.contains(&Client::Vscode) {
+        files.push((VSCODE_LEGACY, Some(Client::Vscode)));
+    }
     if options.instructions {
         for file in ["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"] {
             files.push((file, None));
@@ -991,7 +1054,8 @@ fn uninstall(options: &Options, root: &Path, out: &mut impl Write) -> bool {
         let outcome = match (read(&path), client) {
             (Ok(None), _) => continue,
             (Ok(Some(text)), Some(Client::Codex)) => toml_uninstall(&text),
-            (Ok(Some(text)), Some(client)) => json_uninstall(&text, client.servers_key()),
+            (Ok(Some(text)), Some(_)) if file == VSCODE_LEGACY => json_uninstall(&text, "servers"),
+            (Ok(Some(text)), Some(_)) => json_uninstall(&text, "mcpServers"),
             (Ok(Some(text)), None) => block_uninstall(&text),
             (Err(error), _) => Err(error),
         };
