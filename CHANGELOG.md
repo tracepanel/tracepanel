@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `mcp install` sets VS Code up in `.mcp.json`, which its Copilot reads, and
+  takes the server an older install wrote out of `.vscode/mcp.json`. VS Code
+  drops that file's Local harness in February 2027.
+
 ## 0.18.0 (2026-12-10)
 
 ### Added

@@ -230,9 +230,9 @@ tracepanel-agent mcp install
 ```
 
 It finds the coding agents the project uses by their files and adds the
-server to each one's project config: `.mcp.json` for Claude Code,
-`.cursor/mcp.json`, `.vscode/mcp.json` and `.codex/config.toml`. It keeps
-their other servers, and running it again changes nothing. `--client`
+server to each one's project config: `.mcp.json` for Claude Code and
+VS Code, `.cursor/mcp.json` and `.codex/config.toml`. It keeps their other
+servers, and running it again changes nothing. `--client`
 names the coding agents instead, as in `--client cursor,codex` or `all`. It
 also adds a short block on when to use the tools to `AGENTS.md`, and to
 `CLAUDE.md` when there is one. `--no-instructions` leaves them alone, and
