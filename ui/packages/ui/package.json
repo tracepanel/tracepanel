@@ -21,7 +21,7 @@
   "devDependencies": {
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.0.0",
-    "lefthook": "2.3.1",
+    "lefthook": "2.3.2",
     "openapi-typescript": "7.13.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -32,13 +32,13 @@
     "api": "node scripts/api.mjs"
   },
   "dependencies": {
-    "@tanstack/react-virtual": "3.14.32",
+    "@tanstack/react-virtual": "3.14.34",
     "class-variance-authority": "0.7.1",
     "clsx": "2.1.1",
     "cmdk": "1.1.1",
     "graphql": "17.1.0",
-    "lucide-react": "1.87.0",
-    "radix-ui": "1.8.2",
+    "lucide-react": "1.90.0",
+    "radix-ui": "1.8.4",
     "sql-formatter": "^15.10.0",
     "tailwind-merge": "3.7.3"
   }
