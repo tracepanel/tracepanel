@@ -111,9 +111,7 @@ export function membersOf(trace: Trace, related: Related | undefined, loaded: re
 
 /** What of one trace a scope takes: all of it, or some spans (a record in no span counts by its time). */
 type Part =
-  | "whole"
-  | { ids: ReadonlySet<string>; windows: [number, number][]; outside: [number, number][] }
-  | undefined;
+  "whole" | { ids: ReadonlySet<string>; windows: [number, number][]; outside: [number, number][] } | undefined;
 
 /** A span's id and those of all the spans under it, in its trace. */
 function subtree(trace: Trace, top: string): Set<string> {

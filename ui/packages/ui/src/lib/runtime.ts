@@ -79,9 +79,7 @@ export interface BrandLogo {
  * neutral globe for a page in the browser (no browser's brand), else its monogram.
  */
 export type RuntimeMark =
-  | { type: "logo"; logo: BrandLogo }
-  | { type: "browser" }
-  | { type: "monogram"; letters: string };
+  { type: "logo"; logo: BrandLogo } | { type: "browser" } | { type: "monogram"; letters: string };
 
 // A logo shows only where its owner's published policy allows it, unaltered, in a third party's product to refer to
 // the runtime; ui/packages/ui/src/icons/BRANDS.md lists each brand, its policy and the condition we follow. Kotlin's

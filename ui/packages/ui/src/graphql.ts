@@ -13,15 +13,7 @@ export function formatGraphql(document: string): string {
 }
 
 export type GraphqlTokenType =
-  | "keyword"
-  | "type"
-  | "variable"
-  | "argument"
-  | "directive"
-  | "string"
-  | "number"
-  | "punctuation"
-  | "text";
+  "keyword" | "type" | "variable" | "argument" | "directive" | "string" | "number" | "punctuation" | "text";
 
 const KEYWORDS = new Set(["query", "mutation", "subscription", "fragment", "on", "true", "false", "null"]);
 
