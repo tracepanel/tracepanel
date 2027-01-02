@@ -11,16 +11,7 @@ export type CallsSection = `calls/${string}`;
 
 /** `traces` is search results (⌘K "search all"), not a menu item. */
 export type Section =
-  | EntrySection
-  | "agent"
-  | "services"
-  | CallsSection
-  | "aws"
-  | "mails"
-  | "logs"
-  | "errors"
-  | "issues"
-  | "traces";
+  EntrySection | "agent" | "services" | CallsSection | "aws" | "mails" | "logs" | "errors" | "issues" | "traces";
 const SECTIONS: Section[] = [
   ...ENTRY_SECTIONS,
   "agent",
