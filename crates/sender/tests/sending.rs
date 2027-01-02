@@ -32,6 +32,10 @@ struct Ingest {
     requests: Arc<Mutex<Vec<Request>>>,
 }
 
+/// A cloud that is down. Port 1 is privileged and nothing listens on it: a port freed a moment ago could be taken
+/// by another test's ingest, which then gets this test's batches.
+const CLOSED: &str = "http://127.0.0.1:1";
+
 impl Ingest {
     fn start(answers: &[(u16, &str)]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -290,18 +294,13 @@ fn a_batch_refused_for_good_is_not_sent_again() {
 
 #[test]
 fn what_the_cloud_did_not_take_is_sent_by_the_next_agent() {
-    // Nothing listens on a port freed a moment ago.
-    let closed = {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
     let dir = spool();
     // One batch, packed as it stops: a flush between the two offers would make two.
     let patient = Options {
         flush_every: Duration::from_secs(60),
         ..options()
     };
-    let first = Sender::start(config(&closed), dir.clone(), patient).unwrap();
+    let first = Sender::start(config(CLOSED), dir.clone(), patient).unwrap();
     first.offer(trace("A"));
     first.offer(trace("B"));
     let report = first.stop();
@@ -333,17 +332,13 @@ fn what_the_cloud_did_not_take_is_sent_by_the_next_agent() {
 
 #[test]
 fn a_full_spool_drops_its_oldest_batch() {
-    let closed = {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
     let dir = spool();
     let options = Options {
         batch: 1,
         spool_bytes: 1,
         ..options()
     };
-    let sender = Sender::start(config(&closed), dir.clone(), options).unwrap();
+    let sender = Sender::start(config(CLOSED), dir.clone(), options).unwrap();
 
     for id in ["A", "B", "C"] {
         sender.offer(trace(id));
