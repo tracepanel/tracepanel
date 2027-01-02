@@ -185,7 +185,7 @@ fn every_client_next_to_what_is_there() {
     let files = [
         (
             ".vscode/mcp.json",
-            "{\n\t// Ours.\n\t\"servers\": {\n\t\t\"github\": {\"type\": \"http\", \"url\": \"https://api.githubcopilot.com/mcp/\"}\n\t}\n}\n",
+            "{\n\t// Ours.\n\t\"servers\": {\n\t\t\"github\": {\"type\": \"http\", \"url\": \"https://api.githubcopilot.com/mcp/\"},\n\t\t\"tracepanel\": {\"type\": \"stdio\", \"command\": \"uv\", \"args\": [\"run\", \"tracepanel\", \"mcp\"]}\n\t}\n}\n",
         ),
         (
             ".cursor/mcp.json",
@@ -214,23 +214,21 @@ fn every_client_next_to_what_is_there() {
     assert_eq!(
         out,
         "Command: uv run tracepanel mcp (as given)
-.mcp.json: added for Claude Code
+.mcp.json: added for Claude Code and VS Code
   \"mcpServers\": { \"tracepanel\": {\"type\": \"stdio\", \"command\": \"uv\", \"args\": [\"run\", \"tracepanel\", \"mcp\"]} }
 .cursor/mcp.json: left as is: its \"tracepanel\" runs `tracepanel-agent mcp`, not `uv run tracepanel mcp`; --force replaces it
-.vscode/mcp.json: added for VS Code
-  \"servers\": { \"tracepanel\": {\"type\": \"stdio\", \"command\": \"uv\", \"args\": [\"run\", \"tracepanel\", \"mcp\"]} }
 .codex/config.toml: added for Codex
   [mcp_servers.tracepanel] command = \"uv\", args = [\"run\", \"tracepanel\", \"mcp\"]
+.vscode/mcp.json: removed \"tracepanel\", which VS Code now reads from .mcp.json
 AGENTS.md: added the instructions, between <!-- tracepanel:start --> and <!-- tracepanel:end -->
 CLAUDE.md: added the instructions, between <!-- tracepanel:start --> and <!-- tracepanel:end -->
 Claude Code asks to approve the servers in .mcp.json the first time it starts here.
+VS Code's Copilot reads .mcp.json in a trusted workspace.
 Codex reads .codex/config.toml only in a project you trust.
 "
     );
-    assert_eq!(
-        read(&dir, ".vscode/mcp.json"),
-        "{\n\t// Ours.\n\t\"servers\": {\n\t\t\"github\": {\"type\": \"http\", \"url\": \"https://api.githubcopilot.com/mcp/\"},\n\t\t\"tracepanel\": {\n\t\t\t\"type\": \"stdio\",\n\t\t\t\"command\": \"uv\",\n\t\t\t\"args\": [\"run\", \"tracepanel\", \"mcp\"]\n\t\t}\n\t}\n}\n"
-    );
+    let vscode = "{\n\t// Ours.\n\t\"servers\": {\n\t\t\"github\": {\"type\": \"http\", \"url\": \"https://api.githubcopilot.com/mcp/\"}\n\t}\n}\n";
+    assert_eq!(read(&dir, ".vscode/mcp.json"), vscode);
     assert_eq!(
         read(&dir, ".codex/config.toml"),
         "model = \"gpt-5\"\n\n[mcp_servers.tracepanel]\ncommand = \"uv\"\nargs = [\"run\", \"tracepanel\", \"mcp\"]\n"
@@ -251,13 +249,13 @@ Codex reads .codex/config.toml only in a project you trust.
     assert_eq!(
         out,
         "Command: uv run tracepanel mcp (as given)
-.mcp.json: already set up for Claude Code
+.mcp.json: already set up for Claude Code and VS Code
 .cursor/mcp.json: already set up for Cursor
-.vscode/mcp.json: already set up for VS Code
 .codex/config.toml: already set up for Codex
 AGENTS.md: the instructions are up to date
 CLAUDE.md: the instructions are up to date
 Claude Code asks to approve the servers in .mcp.json the first time it starts here.
+VS Code's Copilot reads .mcp.json in a trusted workspace.
 Codex reads .codex/config.toml only in a project you trust.
 "
     );
@@ -272,7 +270,7 @@ Codex reads .codex/config.toml only in a project you trust.
     for (file, text) in &files[2..] {
         assert_eq!(read(&dir, file), *text, "{file}");
     }
-    assert_eq!(read(&dir, files[0].0), files[0].1);
+    assert_eq!(read(&dir, files[0].0), vscode);
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -339,15 +337,14 @@ fn http_configs_name_the_consoles_url() {
          then point nowhere. Give the console a fixed port (`tracepanel-agent --serve 127.0.0.1:8765`) or keep \
          stdio, the default; HTTP is for clients that reach the agent only over the network (a devcontainer, \
          another machine))
-.mcp.json: added for Claude Code
+.mcp.json: added for Claude Code and VS Code
   \"mcpServers\": { \"tracepanel\": {\"type\": \"http\", \"url\": \"http://127.0.0.1:8765/mcp?values=1\"} }
 .cursor/mcp.json: added for Cursor
   \"mcpServers\": { \"tracepanel\": {\"url\": \"http://127.0.0.1:8765/mcp?values=1\"} }
-.vscode/mcp.json: added for VS Code
-  \"servers\": { \"tracepanel\": {\"type\": \"http\", \"url\": \"http://127.0.0.1:8765/mcp?values=1\"} }
 .codex/config.toml: added for Codex
   [mcp_servers.tracepanel] url = \"http://127.0.0.1:8765/mcp?values=1\"
 Claude Code asks to approve the servers in .mcp.json the first time it starts here.
+VS Code's Copilot reads .mcp.json in a trusted workspace.
 Codex reads .codex/config.toml only in a project you trust.
 "
     );
@@ -361,10 +358,7 @@ Codex reads .codex/config.toml only in a project you trust.
         json(".cursor/mcp.json"),
         serde_json::json!({"mcpServers": {"tracepanel": {"url": url}}})
     );
-    assert_eq!(
-        json(".vscode/mcp.json"),
-        serde_json::json!({"servers": {"tracepanel": {"type": "http", "url": url}}})
-    );
+    assert!(!dir.join(".vscode").exists());
     assert_eq!(
         read(&dir, ".codex/config.toml"),
         format!("[mcp_servers.tracepanel]\nurl = \"{url}\"\n")
@@ -404,4 +398,63 @@ Codex reads .codex/config.toml only in a project you trust.
     );
     assert!(!dir.join(".mcp.json").exists());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_older_vscode_server_runs_from_mcp_json() {
+    let dir = project("vscode");
+    std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+    std::fs::write(
+        dir.join(".vscode/mcp.json"),
+        "{\"servers\": {\"tracepanel\": {\"type\": \"stdio\", \"command\": \"tracepanel-agent\", \"args\": [\"mcp\"]}}}\n",
+    )
+    .unwrap();
+    let install = [
+        "mcp",
+        "install",
+        "--client",
+        "vscode",
+        "--no-instructions",
+        "--command",
+        "uv run tracepanel mcp",
+    ];
+
+    let (code, out) = agent(&dir, &install);
+
+    assert_eq!(code, 1);
+    assert_eq!(
+        out,
+        "Command: uv run tracepanel mcp (as given)
+.mcp.json: added for VS Code
+  \"mcpServers\": { \"tracepanel\": {\"type\": \"stdio\", \"command\": \"uv\", \"args\": [\"run\", \"tracepanel\", \"mcp\"]} }
+.vscode/mcp.json: left as is: its \"tracepanel\" runs `tracepanel-agent mcp`, not `uv run tracepanel mcp`; VS Code runs the one in .mcp.json too, --force removes it
+VS Code's Copilot reads .mcp.json in a trusted workspace.
+"
+    );
+
+    let mut forced = install.to_vec();
+    forced.push("--force");
+    let (code, out) = agent(&dir, &forced);
+
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        "Command: uv run tracepanel mcp (as given)
+.mcp.json: already set up for VS Code
+.vscode/mcp.json: removed \"tracepanel\", which VS Code now reads from .mcp.json
+VS Code's Copilot reads .mcp.json in a trusted workspace.
+"
+    );
+    assert!(!dir.join(".vscode").exists());
+
+    let (code, out) = agent(&dir, &["mcp", "uninstall", "--client", "vscode"]);
+
+    assert_eq!(code, 0);
+    assert_eq!(
+        out,
+        ".mcp.json: removed \"tracepanel\"; nothing else was left, so the file too\n"
+    );
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }

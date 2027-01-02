@@ -63,8 +63,8 @@ const USAGE: &str = "usage: tracepanel-agent [--dir DIR] [--listen unix|tcp:HOST
   --apps       with mcp: MCP Apps, the trace in the chat of clients that render them (Claude, ChatGPT, VS Code);
                others get the same text. Off by default; also $TRACEPANEL_MCP_APPS=1
 
-  mcp install  set the MCP server up in this project for coding agents: .mcp.json (Claude Code),
-               .cursor/mcp.json, .vscode/mcp.json, .codex/config.toml; keeps their other servers and
+  mcp install  set the MCP server up in this project for coding agents: .mcp.json (Claude Code,
+               VS Code), .cursor/mcp.json, .codex/config.toml; keeps their other servers and
                says what it wrote. Adds when to use the tools to AGENTS.md (and CLAUDE.md, if there is one)
   --client     claude, cursor, vscode, codex or all, several with commas (default: those whose files
                the project has, else claude)
